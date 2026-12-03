@@ -1,6 +1,7 @@
 import os
 import sys
 import tempfile
+import time
 
 from burner.gui import (
     HOVER_DELAY_MS,
@@ -45,6 +46,72 @@ def test_build_command_device_target_generic():
     assert "--target" in cmd and "/dev/sdb" in cmd
     assert "--model" not in cmd
     assert "--no-verify" in cmd
+
+
+def test_build_command_windows_device_and_cancel_file():
+    """A Windows physical drive is a block device, not a file, and the GUI's
+    Cancel button reaches it through a sentinel file."""
+    device = r"\\.\PhysicalDrive4"
+    cmd = build_command("C:\\images\\x.img.gz", device, "rg-cubexx", True, 0,
+                         r"C:\tmp\cancel.txt")
+    assert "--target" in cmd and device in cmd
+    assert "--target-file" not in cmd
+    assert "--cancel-file" in cmd and r"C:\tmp\cancel.txt" in cmd
+
+
+def test_worker_cancel_file_is_written_on_interrupt():
+    """Cancel is a sentinel file, not a signal, so it also reaches an elevated
+    child that is not a child of the GUI at all."""
+    import threading
+
+    # Qt drops queued signal emissions when no QApplication exists yet, so the
+    # app has to be up before the worker starts emitting.
+    get_app()
+
+    # The child traps Ctrl-C the way the real CLI does, so both the SIGINT the
+    # GUI sends on Unix and the sentinel file Windows needs stop it.
+    script = (
+        "import os, sys, time\n"
+        "cancel = sys.argv[1]\n"
+        "print('PROGRESS W 1024 2048', flush=True)\n"
+        "try:\n"
+        "    for _ in range(200):\n"
+        "        if os.path.exists(cancel):\n"
+        "            print('stopped early', flush=True)\n"
+        "            sys.exit(0)\n"
+        "        time.sleep(0.05)\n"
+        "except KeyboardInterrupt:\n"
+        "    print('stopped early', flush=True)\n"
+        "    sys.exit(0)\n"
+        "print('ran to completion', flush=True)\n"
+    )
+    cancel = os.path.join(tempfile.gettempdir(), f"knulli-test-cancel-{os.getpid()}.txt")
+    if os.path.exists(cancel):
+        os.remove(cancel)
+
+    worker = FlashWorker([sys.executable, "-c", script, cancel], elevate=False,
+                         cancel_file=cancel)
+    lines, done = [], []
+    worker.log_line.connect(lines.append)
+    worker.finished.connect(lambda ok, msg: done.append((ok, msg)))
+
+    thread = threading.Thread(target=worker.run)
+    thread.start()
+    for _ in range(60):
+        if worker.proc is not None:
+            break
+        time.sleep(0.05)
+    worker.interrupt()
+    thread.join(20000)
+    # Signal slots fire through the GUI event loop; pump it so the queued
+    # log_line/finished emissions land before the assertions run.
+    get_app().processEvents()
+
+    assert open(cancel, "r").read() == "cancel"
+    os.remove(cancel)
+    assert worker.cancelled
+    assert done and done[0][0] is True
+    assert "stopped early" in lines and "ran to completion" not in lines
 
 
 def test_gui_window_smoke():
@@ -207,10 +274,31 @@ def test_poll_detects_card_removed():
                      device_scanner=lambda: list(state["devices"]), auto_poll=False)
     win.device_combo.setCurrentIndex(0)
     state["devices"] = []
-    win.poll_devices()
+    win.poll_devices()          # first miss: not yet conclusive
+    win.poll_devices()          # second, confirmed miss
     assert win.device_combo.count() == 0
     assert not win.flash_button.isEnabled()
     assert "removed" in win.log.toPlainText()
+
+
+def test_poll_ignores_a_single_transient_scan_failure():
+    r"""Get-Disk/`diskutil` occasionally returns nothing for a poll. Reporting the
+    card as "removed" on the first hiccup aborted a real flash, so one miss is
+    tolerated."""
+    app = get_app()
+    card = {"path": "/dev/sdh", "name": "sdh", "size": 32 * 1024**3, "removable": True}
+    state = {"devices": [card]}
+    win = MainWindow(cache_dir="/nonexistent-cache", local_dirs=(),
+                     device_scanner=lambda: list(state["devices"]), auto_poll=False)
+    win.device_combo.setCurrentIndex(0)
+    state["devices"] = []
+    win.poll_devices()
+    assert "removed" not in win.log.toPlainText()
+    assert win.flash_button.isEnabled()
+    state["devices"] = [card]
+    win.poll_devices()
+    assert win.device_combo.currentData() == "/dev/sdh"
+    assert win._miss_counts.get("/dev/sdh") == 0
 
 
 def test_poll_new_card_keeps_selection():
@@ -250,24 +338,29 @@ def test_poll_aborts_mid_flash_on_removal():
     win._worker = worker
     state["devices"] = []
     win.poll_devices()
+    win.poll_devices()
     assert worker.interrupted
     assert "mid-flash" in win.log.toPlainText()
 
 
-def test_worker_pipes_password_to_sudo():
+def test_worker_pipes_password_to_sudo(monkeypatch):
     app = get_app()
     import tempfile
 
+    # Exercise the Unix sudo -S path explicitly so the test does not raise a
+    # real UAC prompt on Windows.
+    monkeypatch.setattr(os, "name", "posix")
     with tempfile.TemporaryDirectory() as tmp:
-        fake = os.path.join(tmp, "fakesudo")
+        # A Python stand-in for sudo so the stdin piping is exercised on
+        # Windows as well as on Unix.
+        fake = os.path.join(tmp, "fakesudo.py")
         with open(fake, "w") as fh:
-            fh.write("#!/bin/sh\ncat\n")
-        os.chmod(fake, 0o755)
+            fh.write("import sys\nprint(sys.stdin.read())\n")
 
         from burner import gui
 
         orig = gui.elevation_command
-        gui.elevation_command = lambda cmd, prefer_password=True: [fake, "-S", "-p", ""]
+        gui.elevation_command = lambda cmd, prefer_password=True: [sys.executable, fake, "-S", "-p", ""]
         try:
             worker = gui.FlashWorker(["knulli-burner", "flash"], elevate=True, password="hunter2")
             lines, ok = [], []
@@ -374,13 +467,13 @@ def test_status_banner_percentage_and_no_countdown_spin():
 
 def test_worker_parses_download_and_stage_lines():
     app = get_app()
-    worker = FlashWorker(
-        ["sh", "-c",
-         'echo "Downloading knulli.img.gz"; echo "PROGRESS D 512 1024"; '
-         'echo "Flashed 1024"; echo "PROGRESS V 1024 1024"; '
-         'echo "Pinned boot partition"; echo "Done."'],
-        elevate=False,
+    script = (
+        "import sys\n"
+        "for line in ['Downloading knulli.img.gz', 'PROGRESS D 512 1024', "
+        "'Flashed 1024', 'PROGRESS V 1024 1024', 'Pinned boot partition', 'Done.']:\n"
+        "    print(line)\n"
     )
+    worker = FlashWorker([sys.executable, "-c", script], elevate=False)
     phases = []
     progress = []
     worker.phase.connect(phases.append)
@@ -787,3 +880,39 @@ def test_details_panel_is_collapsible_and_closed_by_default():
         assert "device busy" in win.log.toPlainText()
         win._hide_hover_tip()
         win.close()
+
+
+def test_windows_worker_marks_the_child_as_already_elevated(monkeypatch, tmp_path):
+    """The GUI starts the flash through the UAC prompt. The child is then already
+    administrator, so it must not prompt a second time, and all three output
+    files (child stdout, child stderr, wrapper stderr) are tailed."""
+    import subprocess
+
+    from burner import gui
+
+    out = tmp_path / "out.txt"
+    err = tmp_path / "err.txt"
+    wrapper = tmp_path / "wrapper.txt"
+    out.write_text("PROGRESS W 2048 4096\nDone.\n", encoding="utf-8")
+    err.write_text("Access Denied\n", encoding="utf-8")
+
+    captured = {}
+
+    def fake_popen(cmd, env=None, elevate=True):
+        captured["cmd"] = cmd
+        captured["env"] = env
+        captured["elevate"] = elevate
+        return subprocess.Popen([sys.executable, "-c", "pass"]), \
+            [str(out), str(err), str(wrapper)]
+
+    monkeypatch.setattr(gui, "elevated_popen", fake_popen)
+    monkeypatch.setattr(gui, "is_windows", lambda: True)
+    worker = FlashWorker(
+        build_command("x.img.gz", "\\\\.\\PhysicalDrive1", SELECT, True, 0),
+        elevate=True,
+    )
+    worker.run()
+    assert captured["env"] == {"KNULLI_BURNER_ELEVATED": "1"}
+    assert captured["elevate"] is True
+    assert "--target" in captured["cmd"]
+    assert captured["cmd"][captured["cmd"].index("--target") + 1] == "\\\\.\\PhysicalDrive1"

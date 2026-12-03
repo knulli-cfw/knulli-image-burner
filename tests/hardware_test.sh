@@ -102,25 +102,32 @@ fi
 
 # ---------------------------------------------------------------- 3. untouched regions
 echo "=== 3. Original image regions are byte-identical ==="
-card_head=$(head -c 37748736 "$TARGET" | sha256sum | cut -d' ' -f1)
-img_head=$(gzip -dc "$IMAGE" | head -c 37748736 | sha256sum | cut -d' ' -f1)
+# LBA 0 (protective MBR size) and LBA 1 (primary GPT header) are rewritten on
+# purpose when the burner fits the GPT to the card; they are checked in step 4.
+card_head=$(head -c 37748736 "$TARGET" | tail -c +1025 | sha256sum | cut -d' ' -f1)
+img_head=$(gzip -dc "$IMAGE" | head -c 37748736 | tail -c +1025 | sha256sum | cut -d' ' -f1)
 if [ "$card_head" = "$img_head" ]; then
-    report 0 "bootloader/boot-package region (first 36 MB) matches source image exactly"
+    report 0 "LBA 2 up to the boot FAT (boot0 slots, GPT array, boot package) matches the source image"
 else
     report 1 "bootloader region differs ($card_head vs $img_head)"
 fi
 
 # ---------------------------------------------------------------- 4. GPT sanity
-echo "=== 4. GPT partition table readable from the card ==="
+echo "=== 4. GPT partition table valid on the card ==="
 if PYTHONPATH=/opt/fdata/burner/src timeout 60 "$PY" - "$TARGET" <<'EOF'
 import sys
-from burner.gpt import find_boot_fat
-bp = find_boot_fat(open(sys.argv[1], "rb"))
+from burner.devices import device_size
+from burner.gpt import find_boot_fat, gpt_status
+fh = open(sys.argv[1], "rb")
+status = gpt_status(fh, device_size(sys.argv[1]) or None)
+for problem in status["problems"]:
+    print("  problem:", problem)
+bp = find_boot_fat(fh)
 print(" ", bp)
-sys.exit(0 if bp["name"] == "boot-resource" else 1)
+sys.exit(0 if status["ok"] and bp["name"] == "boot-resource" else 1)
 EOF
 then
-    report 0 "boot-resource partition located on the flashed card"
+    report 0 "primary + backup GPT valid (backup at the end of the card), boot-resource found"
 else
     report 1 "boot-resource partition not found on the card"
 fi

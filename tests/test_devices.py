@@ -1,12 +1,24 @@
+import json
+import os
 import plistlib
+import re
+import shutil
+import subprocess
 import sys
 
+import pytest
+
+from burner import devices as devices_module
 from burner.devices import (
+    GET_DISK_SCRIPT,
     device_size,
     list_devices,
     list_macos_devices,
+    list_windows_devices,
     mounted_devices_for,
+    release_windows_volumes,
     unmount_device,
+    unmount_windows_device,
 )
 
 
@@ -99,6 +111,7 @@ def test_size_cap_applies_to_linux_devices(monkeypatch):
         {"path": "/dev/sdb", "name": "sdb", "size": 3600000000000, "removable": True},
     ]
     monkeypatch.setattr("burner.devices.list_linux_devices", lambda: fake)
+    monkeypatch.setattr(sys, "platform", "linux")
     assert [d["path"] for d in list_devices()] == ["/dev/sdh"]
     assert len(list_devices(show_all=True)) == 2
 
@@ -137,3 +150,317 @@ def test_raw_device_path_mac(monkeypatch):
     monkeypatch.setattr(sys, "platform", "darwin")
     assert raw_device_path("/dev/disk15") == "/dev/rdisk15"
     assert raw_device_path("/dev/disk15s1") == "/dev/rdisk15s1"
+
+
+# ---------------------------------------------------------------- Windows
+# Canned `Get-Disk` output from a machine with an SD card in the reader.
+GET_DISK = [
+    {"Number": 0, "Size": 2000398934016, "FriendlyName": "NVMe SSD", "BusType": "NVMe",
+     "MediaType": "Fixed hard disk media",
+     "IsSystem": True, "IsBoot": True, "IsOffline": False, "IsReadOnly": False},
+    {"Number": 4, "Size": 64424509440, "FriendlyName": "SD card", "BusType": "SD",
+     "MediaType": "Removable Media",
+     "IsSystem": False, "IsBoot": False, "IsOffline": False, "IsReadOnly": False},
+    {"Number": 5, "Size": 32212254720, "FriendlyName": "USB stick", "BusType": "USB",
+     "MediaType": "Removable Media",
+     "IsSystem": False, "IsBoot": False, "IsOffline": False, "IsReadOnly": False},
+    {"Number": 6, "Size": 1500000000000, "FriendlyName": "External HDD", "BusType": "USB",
+     "MediaType": "Fixed hard disk media",
+     "IsSystem": False, "IsBoot": False, "IsOffline": False, "IsReadOnly": False},
+    {"Number": 7, "Size": 64424509440, "FriendlyName": "Card in a reader", "BusType": "USB",
+     "MediaType": "Removable Media",
+     "IsSystem": False, "IsBoot": False, "IsOffline": True, "IsReadOnly": False},
+]
+
+
+def pretend_windows(monkeypatch):
+    r"""Make `devices` believe it is on Windows.
+
+    The enumeration/filtering code is platform-independent once the PowerShell
+    stub answers, so patching the one platform check lets the Windows paths be
+    tested on Linux and macOS too - which is how the `\\.\PhysicalDriveN` path,
+    the BusType filter and the size cap are validated without a Windows machine.
+    """
+    monkeypatch.setattr(devices_module, "is_windows", lambda: True)
+
+
+class FakePS:
+    """Records the PowerShell script that was run and answers with canned output.
+
+    `partitions` are `Get-Partition` rows for the disk under test.
+    """
+
+    def __init__(self, rows=None, partitions=None):
+        self.rows = rows if rows is not None else GET_DISK
+        self.partitions = [dict(p) for p in (partitions or [])]
+        self.scripts = []
+
+    def run(self, cmd, capture_output=True, check=False, **kw):
+        script = cmd[-1]
+        self.scripts.append(script)
+
+        class R:
+            returncode = 0
+
+        r = R()
+        if "Get-Disk" in script and "-Number" in script:
+            number = int(script.split("-Number")[1].split(")")[0].split("|")[0].strip())
+            rows = [d for d in self.rows if d.get("Number") == number]
+            if ".Size" in script:
+                r.stdout = str(rows[0]["Size"]) if rows else "0"
+            else:
+                r.stdout = json.dumps(rows[0]) if rows else "null"
+        elif "Get-Partition" in script:
+            r.stdout = json.dumps(self.partitions)
+        elif "Get-Disk" in script:
+            r.stdout = json.dumps(self.rows)
+        else:
+            r.stdout = ""
+        return r
+
+
+def test_windows_device_paths_and_filter(monkeypatch):
+    r"""The device path is `\\.\PhysicalDriveN`, never `\\.\PhysicalDiskN`, and
+    BusType (not the non-existent `Removable`) is what identifies a card."""
+    fake = FakePS()
+    monkeypatch.setattr("subprocess.run", fake.run)
+    devices = list_windows_devices()
+    paths = [d["path"] for d in devices]
+    assert paths == ["\\\\.\\PhysicalDrive4", "\\\\.\\PhysicalDrive5",
+                     "\\\\.\\PhysicalDrive6"]
+    # the system NVMe drive and an offline card are filtered out
+    assert "PhysicalDrive0" not in "".join(paths)
+    assert "PhysicalDrive7" not in "".join(paths)
+    assert "PhysicalDisk" not in fake.scripts[0]
+    script = fake.scripts[0]
+    assert "IsSystem" in script and "IsBoot" in script and "IsOffline" in script
+    sd = next(d for d in devices if d["path"] == "\\\\.\\PhysicalDrive4")
+    assert sd["name"] == "SD card"
+    assert sd["removable"] is True
+    assert sd["size"] == 64424509440
+    usb = next(d for d in devices if d["path"] == "\\\\.\\PhysicalDrive5")
+    assert usb["removable"] is True     # WMI MediaType says "Removable Media"
+    assert usb["kind"] == "USB card"    # a card in a USB reader is still a card
+    hdd = next(d for d in devices if d["path"] == "\\\\.\\PhysicalDrive6")
+    assert hdd["removable"] is False    # an external enclosure is not a card
+    assert hdd["kind"] == "USB drive"
+
+
+def test_no_internal_device_is_ever_a_candidate(monkeypatch):
+    """BusType NVMe/SCSI/SATA is internal: it must never be offered, not even
+    with --all / the "show larger than 256 GB" toggle."""
+    pretend_windows(monkeypatch)
+    fake = FakePS(rows=[
+        {"Number": 0, "Size": 2000398934016, "FriendlyName": "NVMe SSD",
+         "BusType": "NVMe", "MediaType": "Fixed hard disk media",
+         "IsSystem": False, "IsBoot": False, "IsOffline": False, "IsReadOnly": False},
+        {"Number": 3, "Size": 1000000000000, "FriendlyName": "Internal SATA",
+         "BusType": "SATA", "MediaType": "Fixed hard disk media",
+         "IsSystem": False, "IsBoot": False, "IsOffline": False, "IsReadOnly": False},
+        {"Number": 4, "Size": 64424509440, "FriendlyName": "SD card",
+         "BusType": "SD", "MediaType": "Removable Media",
+         "IsSystem": False, "IsBoot": False, "IsOffline": False, "IsReadOnly": False},
+    ])
+    monkeypatch.setattr("subprocess.run", fake.run)
+    for show_all in (False, True):
+        assert [d["path"] for d in list_devices(show_all=show_all)] == [
+            "\\\\.\\PhysicalDrive4"
+        ]
+
+
+def test_windows_device_single_disk_json_object(monkeypatch):
+    """ConvertTo-Json returns an object (not a list) when there is one disk."""
+    fake = FakePS(rows=[{"Number": 2, "Size": 32000000000, "FriendlyName": "SD",
+                        "BusType": "MMC"}])
+    monkeypatch.setattr("subprocess.run", fake.run)
+    devices = list_windows_devices()
+    assert devices == [{"path": "\\\\.\\PhysicalDrive2", "name": "SD",
+                       "label": "External Drive", "size": 32000000000,
+                       "removable": True, "bus": "MMC", "kind": "MMC card"}]
+
+
+def test_generic_reader_names_are_relabelled(monkeypatch):
+    """Cheap readers identify themselves as "Generic MassStorageClass", which is
+    meaningless in a target list; the GUI and CLI show "External Drive" instead,
+    while a real vendor name is kept."""
+    fake = FakePS(rows=[
+        {"Number": 1, "Size": 62883102720, "FriendlyName": "Generic MassStorageClass",
+         "BusType": "USB", "MediaType": "Removable Media",
+         "IsSystem": False, "IsBoot": False, "IsOffline": False, "IsReadOnly": False},
+        {"Number": 8, "Size": 32000000000, "FriendlyName": "SanDisk Ultra",
+         "BusType": "SD", "MediaType": "Removable Media",
+         "IsSystem": False, "IsBoot": False, "IsOffline": False, "IsReadOnly": False},
+    ])
+    monkeypatch.setattr("subprocess.run", fake.run)
+    devices = {d["path"]: d for d in list_windows_devices()}
+    assert devices["\\\\.\\PhysicalDrive1"]["name"] == "Generic MassStorageClass"
+    assert devices["\\\\.\\PhysicalDrive1"]["label"] == "External Drive"
+    assert devices["\\\\.\\PhysicalDrive8"]["label"] == "SanDisk Ultra"
+
+
+def test_windows_devices_respect_the_size_cap(monkeypatch):
+    fake = FakePS()
+    monkeypatch.setattr("subprocess.run", fake.run)
+    pretend_windows(monkeypatch)
+    paths = [d["path"] for d in list_devices()]
+    assert "\\\\.\\PhysicalDrive6" not in paths      # 1.5 TB external hidden
+    assert "\\\\.\\PhysicalDrive4" in paths          # the SD card stays
+    assert "\\\\.\\PhysicalDrive6" in [d["path"] for d in list_devices(show_all=True)]
+
+
+def test_windows_device_size(monkeypatch):
+    fake = FakePS()
+    monkeypatch.setattr("subprocess.run", fake.run)
+    pretend_windows(monkeypatch)
+    assert device_size("\\\\.\\PhysicalDrive4") == 64424509440
+
+
+def test_internal_devices_are_refused(monkeypatch):
+    from burner.devices import is_internal_device
+
+    fake = FakePS()
+    monkeypatch.setattr("subprocess.run", fake.run)
+    assert is_internal_device("\\\\.\\PhysicalDrive0") is True   # the system NVMe
+    assert is_internal_device("\\\\.\\PhysicalDrive4") is False  # the SD card
+    assert is_internal_device("\\\\.\\PhysicalDrive7") is True   # offline reader
+    assert is_internal_device("/dev/sdb") is False  # no WMI lookup on Unix paths
+
+
+def test_windows_mounts_are_scoped_to_one_disk(monkeypatch):
+    fake = FakePS(partitions=[{"DiskNumber": 4, "DriveLetter": "Z"},
+                              {"DiskNumber": 4, "DriveLetter": "Y"}])
+    monkeypatch.setattr("subprocess.run", fake.run)
+    pretend_windows(monkeypatch)
+    mounts = mounted_devices_for("\\\\.\\PhysicalDrive4")
+    dev = "\\\\.\\PhysicalDrive4"  # '\\.\PhysicalDrive4' addresses the whole physical drive
+    assert mounts == [(dev, "Z:"), (dev, "Y:")]
+    assert "DiskNumber 4" in fake.scripts[0]  # never a wildcard over all disks
+
+
+GUID_Z = "\\\\?\\Volume{11111111-2222-3333-4444-555555555555}"
+GUID_X = "\\\\?\\Volume{aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}"
+
+
+def test_windows_unmount_never_touches_access_paths(monkeypatch):
+    r"""Volumes are locked through their `\\?\Volume{GUID}` names: no drive
+    letter is assigned or removed, because changing the disk's configuration is
+    what invites Windows to rewrite the partition table of the card."""
+    fake = FakePS(
+        partitions=[
+            {"DiskNumber": 4, "PartitionNumber": 1, "Offset": 37748736,
+             "Size": 5368709120, "DriveLetter": "Z",
+             "AccessPaths": ["Z:\\", GUID_Z + "\\"]},
+            {"DiskNumber": 4, "PartitionNumber": 2, "Offset": 5406457856,
+             "Size": 536870912, "DriveLetter": None, "AccessPaths": None},
+        ],
+    )
+    monkeypatch.setattr("subprocess.run", fake.run)
+    monkeypatch.setattr(devices_module, "blocked_windows_ranges", lambda device: [])
+    locked = []
+    monkeypatch.setattr(devices_module, "lock_volume",
+                        lambda path: locked.append(path) or object())
+    devices_module._LOCKED_VOLUMES.clear()
+    released = unmount_windows_device("\\\\.\\PhysicalDrive4")
+    assert released == ["Z:"]
+    assert locked == [GUID_Z]                   # GUID path, no trailing backslash
+    scripts = " ".join(fake.scripts)
+    assert "AccessPath" not in scripts.replace("AccessPaths", "")
+    assert "Remove-Partition" not in scripts
+    assert "DiskNumber 4" in scripts            # never a wildcard over all disks
+    devices_module._LOCKED_VOLUMES.clear()
+
+
+def test_partition_volumes_prefers_guid_paths():
+    rows = [
+        {"PartitionNumber": 1, "DriveLetter": "D", "AccessPaths": ["D:\\", GUID_Z + "\\"]},
+        {"PartitionNumber": 2, "DriveLetter": None, "AccessPaths": [GUID_X + "\\"]},
+        {"PartitionNumber": 3, "DriveLetter": "E", "AccessPaths": ["E:\\"]},
+        {"PartitionNumber": 4, "DriveLetter": None, "AccessPaths": None},
+    ]
+    fake = FakePS(partitions=rows)
+    import subprocess as sp
+    orig = sp.run
+    sp.run = fake.run
+    try:
+        volumes = devices_module.partition_volumes(4)
+    finally:
+        sp.run = orig
+    assert volumes == [("D:", GUID_Z), ("Volume{aaaaaaaa}", GUID_X), ("E:", "\\\\.\\E:")]
+
+
+def test_unmount_re_scans_until_writes_are_allowed(monkeypatch):
+    r"""A card with a stale partition table looks like one pseudo volume. Locking
+    that makes the mount manager re-read the GPT and mount the real FAT volume,
+    which blocks raw writes again - so unmounting has to re-enumerate the disk
+    until nothing is write-blocked."""
+    devices_module._LOCKED_VOLUMES.clear()
+    volumes = [[("Z:", GUID_Z)], [("Z:", GUID_Z), ("D:", GUID_X)]]
+    monkeypatch.setattr(devices_module, "partition_volumes",
+                        lambda number: volumes.pop(0) if len(volumes) > 1 else volumes[0])
+    blocked = [[(37748736, 5368709120)], []]
+    calls = []
+
+    def blocked_stub(device):
+        calls.append(len(calls))
+        return blocked[min(len(calls) - 1, 1)]
+
+    monkeypatch.setattr(devices_module, "blocked_windows_ranges", blocked_stub)
+    monkeypatch.setattr(devices_module, "lock_volume", lambda path: object())
+    released = unmount_windows_device("\\\\.\\PhysicalDrive4")
+    assert released == ["Z:", "D:"]
+    assert len(calls) == 2
+    devices_module._LOCKED_VOLUMES.clear()
+
+
+def test_windows_unmount_keeps_the_volume_handles(monkeypatch):
+    r"""A dismounted volume can be re-mounted by the OS the moment the handle
+    is closed, so the handles have to survive until the write is finished, and
+    releasing them must not touch the drive letters either."""
+    fake = FakePS(partitions=[
+        {"DiskNumber": 4, "PartitionNumber": 1, "Offset": 37748736, "Size": 5368709120,
+         "DriveLetter": "Z", "AccessPaths": ["Z:\\", GUID_Z + "\\"]},
+        {"DiskNumber": 4, "PartitionNumber": 2, "Offset": 5406457856, "Size": 536870912,
+         "DriveLetter": None, "AccessPaths": [GUID_X + "\\"]},
+    ])
+    monkeypatch.setattr("subprocess.run", fake.run)
+    monkeypatch.setattr(devices_module, "refresh_disk_properties", lambda path: True)
+    monkeypatch.setattr(devices_module, "blocked_windows_ranges", lambda device: [])
+    devices_module._LOCKED_VOLUMES.clear()
+    handles = {}
+
+    def lock(path):
+        handles[path] = object()
+        return handles[path]
+
+    monkeypatch.setattr(devices_module, "lock_volume", lock)
+    released = unmount_windows_device("\\\\.\\PhysicalDrive4")
+    assert released == ["Z:", "Volume{aaaaaaaa}"]
+    assert devices_module._LOCKED_VOLUMES == {
+        (4, GUID_Z): (handles[GUID_Z], "Z:"),
+        (4, GUID_X): (handles[GUID_X], "Volume{aaaaaaaa}"),
+    }
+
+    released_handles = []
+    monkeypatch.setattr(devices_module, "release_volume",
+                        lambda handle: released_handles.append(handle))
+    n_scripts = len(fake.scripts)
+    dropped = release_windows_volumes("\\\\.\\PhysicalDrive4")
+    assert dropped == ["Z:", "Volume{aaaaaaaa}"]
+    assert set(released_handles) == set(handles.values())
+    assert not devices_module._LOCKED_VOLUMES
+    assert fake.scripts[n_scripts:] == []      # no PowerShell at all on release
+
+
+def test_windows_scripts_are_valid_powershell():
+    """The mocked tests never parse the scripts, so a PowerShell syntax error
+    (e.g. `not` instead of `-not`) silently returns an empty device list. Run the
+    real parser and, on Windows, the real command."""
+    if not shutil.which("powershell"):
+        pytest.skip("PowerShell is not available")
+    proc = subprocess.run(
+        ["powershell", "-NoProfile", "-NonInteractive", "-Command", GET_DISK_SCRIPT],
+        capture_output=True, text=True,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "not recognized" not in proc.stderr
+

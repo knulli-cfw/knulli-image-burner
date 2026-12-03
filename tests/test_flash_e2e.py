@@ -1,3 +1,4 @@
+import io
 import os
 import tempfile
 
@@ -85,3 +86,74 @@ def test_verify_detects_and_repairs_corruption():
         with open(card, "rb") as dst:
             dst.seek(pos)
             assert dst.read(1) == data[pos:pos + 1]
+
+
+def test_flash_recovers_when_windows_refuses_a_chunk():
+    """Windows refuses raw writes that overlap a mounted volume.
+
+    The fixture is a drive with one mounted volume starting at 37,748,736 (the
+    offset of the knulli boot partition on a real card): the 8 MiB chunk that
+    straddles that boundary is refused. The recovery hook is what re-locks the
+    volume, and the flash has to reach the end anyway.
+    """
+    from burner.writer import flash
+
+    class Drive:
+        def __init__(self, volume_start):
+            self.buf = bytearray()
+            self.pos = 0
+            self.volume_start = volume_start
+            self.mounted = True
+            self.denials = 0
+            self.recoveries = 0
+
+        def seek(self, off):
+            self.pos = off
+            return off
+
+        def write(self, data):
+            if self.mounted and self.pos < self.volume_start < self.pos + len(data):
+                self.denials += 1
+                raise OSError(9, "Bad file descriptor")  # what CPython reports
+            need = self.pos + len(data)
+            if len(self.buf) < need:
+                self.buf.extend(b"\x00" * (need - len(self.buf)))
+            self.buf[self.pos:need] = data
+            self.pos = need
+            return len(data)
+
+        def flush(self):
+            pass
+
+    drive = Drive(37_748_736)
+    data = os.urandom(48 * 1024 * 1024)
+
+    def recover(exc, offset):
+        drive.recoveries += 1
+        drive.mounted = False
+        return True
+
+    written, records = flash(io.BytesIO(data), drive, recovery=recover)
+    assert drive.denials == 1 and drive.recoveries == 1
+    assert written == len(data)
+    assert bytes(drive.buf) == data
+    assert len(records) == 6
+
+
+def test_flash_gives_up_when_recovery_is_not_possible():
+    from burner.writer import flash
+
+    class AlwaysDenied:
+        def seek(self, off):
+            return off
+
+        def write(self, data):
+            raise OSError(9, "Bad file descriptor")
+
+        def flush(self):
+            pass
+
+    with pytest.raises(OSError) as exc:
+        flash(io.BytesIO(b"x" * 1024), AlwaysDenied(), chunk=512,
+             recovery=lambda e, o: False)
+    assert "write at offset 0" in str(exc.value)

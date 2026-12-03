@@ -172,3 +172,104 @@ def test_knulli_ffff_padded_lfn_and_duplicate_entries():
             fh.seek(ROOT_SECTOR * 512 + 96)
             assert fh.read(1) == b"\xe5"
         assert fsck_ok(path)
+
+
+def _root_raw_entries(fh, count=32):
+    fh.seek(ROOT_SECTOR * 512)
+    data = fh.read(count * 32)
+    return [data[i:i + 32] for i in range(0, len(data), 32)]
+
+
+def _lfn_codes(entry):
+    return [struct.unpack_from("<H", entry, o)[0]
+            for o in (1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30)]
+
+
+def test_created_long_name_is_terminated_and_ffff_padded():
+    """VFAT: a long name shorter than its 13-character block ends with one
+    0x0000 and the rest is 0xFFFF. Windows ignores a zero-padded long name and
+    shows the 8.3 name instead - which is how a pinned card ended up with
+    `KNULLI.ENV` instead of `knulli.env`."""
+    with tempfile.TemporaryDirectory() as tmp:
+        path = make_knulli_fat(os.path.join(tmp, "boot.vfat"))
+        with open(path, "r+b") as fh:
+            fs = FatFS(fh)
+            fs.write_file("knulli.env", b"knulli_device=rg40xx-v\n")
+            fh.flush()
+            entries = _root_raw_entries(fh)
+        lfn = next(e for e in entries if e[11] == 0x0F)
+        assert lfn[0] == 0x41
+        codes = _lfn_codes(lfn)
+        assert "".join(map(chr, codes[:10])) == "knulli.env"
+        assert codes[10] == 0x0000
+        assert codes[11:] == [0xFFFF, 0xFFFF]
+        assert fsck_ok(path)
+
+
+def test_created_files_have_archive_attribute_and_timestamps():
+    with tempfile.TemporaryDirectory() as tmp:
+        path = make_knulli_fat(os.path.join(tmp, "boot.vfat"))
+        with open(path, "r+b") as fh:
+            fs = FatFS(fh)
+            fs.write_file("knulli.device", b"rg-cubexx\n")
+            fh.flush()
+            entry = fs.find("knulli.device")
+            fh.seek(entry.offset)
+            short = fh.read(32)
+        assert short[11] == 0x20
+        mtime, mdate = struct.unpack_from("<HH", short, 22)
+        year = 1980 + (mdate >> 9)
+        month = (mdate >> 5) & 0x0F
+        assert year >= 2024 and 1 <= month <= 12
+        assert struct.unpack_from("<H", short, 16)[0] == mdate  # created == modified
+
+
+def test_removed_entries_are_marked_e5_including_their_long_name():
+    """Byte 0 of an LFN entry is its sequence number: writing 0x05 there (the
+    old behaviour) leaves a live orphan fragment that Windows/Linux still see."""
+    with tempfile.TemporaryDirectory() as tmp:
+        path = make_knulli_fat(os.path.join(tmp, "boot.vfat"))
+        with open(path, "r+b") as fh:
+            fs = FatFS(fh)
+            fs.write_file("knulli.device", b"rg-cubexx\n")
+            entry = fs.find("knulli.device")
+            assert entry.lfn_offsets
+            fs._remove_entry(entry)
+            fh.flush()
+            for off in list(entry.lfn_offsets) + [entry.offset]:
+                fh.seek(off)
+                assert fh.read(1) == b"\xe5"
+            assert fs.find("knulli.device") is None
+        assert fsck_ok(path)
+
+
+def test_orphan_long_name_fragments_do_not_leak_into_the_next_name():
+    with tempfile.TemporaryDirectory() as tmp:
+        path = make_knulli_fat(os.path.join(tmp, "boot.vfat"))
+        with open(path, "r+b") as fh:
+            fs = FatFS(fh)
+            fs.write_file("knulli.env", b"x\n")
+            fh.flush()
+            entries = _root_raw_entries(fh)
+            idx = next(i for i, e in enumerate(entries) if e[11] == 0x0F)
+            # an orphaned fragment (sequence 5, wrong checksum) right before the chain
+            orphan = bytearray(entries[idx])
+            orphan[0] = 0x05
+            orphan[13] ^= 0x55
+            fh.seek(ROOT_SECTOR * 512 + (idx + 2) * 32)
+            tail = fh.read(64)
+            fh.seek(ROOT_SECTOR * 512 + idx * 32)
+            fh.write(bytes(orphan) + entries[idx] + entries[idx + 1] + tail)
+            fh.flush()
+            names = [e.name for e in FatFS(fh).dir_entries(fs.root_cluster)]
+        assert "knulli.env" in names
+
+
+def test_read_file_returns_exactly_the_file_size():
+    with tempfile.TemporaryDirectory() as tmp:
+        path = make_knulli_fat(os.path.join(tmp, "boot.vfat"))
+        payload = bytes(range(256)) * 50  # spans several clusters
+        with open(path, "r+b") as fh:
+            fs = FatFS(fh)
+            fs.write_file("big.bin", payload)
+            assert fs.read_file("big.bin") == payload

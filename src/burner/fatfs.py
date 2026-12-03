@@ -12,6 +12,7 @@ commit.
 from __future__ import annotations
 
 import struct
+import time
 
 FAT32_MARKER = 0x0FFFFFF8
 FREE = 0x00000000
@@ -165,11 +166,20 @@ class FatFS:
                 entry = sector_data[i:i + 32]
                 if entry[0] == 0x00:
                     break  # end of directory
-                if entry[0] in (0x05, 0xE5):
-                    continue  # deleted LFN / short entry markers
+                if entry[0] == 0xE5:
+                    # Deleted entry (short or LFN). It also breaks any LFN chain
+                    # in progress.
+                    lfn_chars, lfn_chk, lfn_offsets = [], None, []
+                    continue
                 offset = self.base + self._cluster_to_sector(cluster) * self.byts_per_sec + i
                 attr = entry[11]
                 if attr == 0x0F:  # VFAT LFN entry
+                    if entry[0] & 0x40:
+                        # First (last-in-name) entry of a new chain: drop any
+                        # orphaned fragments collected before it.
+                        lfn_chars, lfn_offsets = [], []
+                    elif lfn_chk is not None and entry[13] != lfn_chk:
+                        lfn_chars, lfn_offsets = [], []
                     lfn_chk = entry[13]
                     chars = []
                     for o in (1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30):
@@ -180,15 +190,19 @@ class FatFS:
                     continue
                 if attr == 0x12:
                     continue  # reserved entries (dot-dot etc.)
-                base = entry[0:8].decode("ascii", "replace").rstrip().lower()
-                ext = entry[8:11].decode("ascii", "replace").rstrip().lower()
+                raw_name = bytearray(entry[0:11])
+                if raw_name[0] == 0x05:
+                    raw_name[0] = 0xE5  # 0x05 escapes a name starting with 0xE5
+                base = raw_name[0:8].decode("latin-1").rstrip().lower()
+                ext = raw_name[8:11].decode("latin-1").rstrip().lower()
                 sfn = base + ("." + ext if ext else "")
                 lfn = None
                 if lfn_chars:
-                    # knulli/dosfstools pads the final LFN block with 0xFFFF;
-                    # the MS spec uses 0x00. Strip both so names compare cleanly.
-                    joined = "".join(chr(c) for c in lfn_chars if c not in (0, 0xFFFF))
-                    if lfn_chk is None or lfn_checksum(entry[0:11].decode("ascii")) == lfn_chk:
+                    # The name ends at the first 0x0000; the rest of the last
+                    # block is 0xFFFF padding.
+                    codes = lfn_chars[:lfn_chars.index(0)] if 0 in lfn_chars else lfn_chars
+                    joined = "".join(chr(c) for c in codes if c != 0xFFFF)
+                    if lfn_chk is None or lfn_checksum(bytes(entry[0:11])) == lfn_chk:
                         lfn = joined
                 hi = struct.unpack_from("<H", entry, 20)[0]
                 lo = struct.unpack_from("<H", entry, 26)[0]
@@ -219,10 +233,14 @@ class FatFS:
         entry = self.find(path)
         if entry is None or not entry.is_file():
             raise FatError(f"file not found: {path}")
-        data = b""
+        parts = []
+        remaining = entry.size
         for cluster in self.cluster_chain(entry.cluster):
-            data += self.read_cluster(cluster)
-        return data[: entry.size]
+            if remaining <= 0:
+                break
+            parts.append(self.read_cluster(cluster)[:remaining])
+            remaining -= self.cluster_size
+        return b"".join(parts)
 
     def _make_sfn(self, parent_cluster, name):
         base = name.split(".")[0][:8] or "FILE"
@@ -274,14 +292,20 @@ class FatFS:
 
     def _remove_entry(self, entry):
         """Mark a short entry and its LFN chain as deleted and free its clusters."""
+        # 0xE5 is the "deleted" marker for LFN entries too. (Byte 0 of an LFN
+        # entry is its sequence number, so anything else - e.g. 0x05 - leaves
+        # a live, orphaned long-name fragment behind.)
         for off in entry.lfn_offsets:
             self.stream.seek(off)
-            self.stream.write(b"\x05")
+            self.stream.write(b"\xe5")
         self.stream.seek(entry.offset)
         self.stream.write(b"\xe5")
         for c in self.cluster_chain(entry.cluster):
             self._set_fat_entry(c, FREE)
         self.commit()
+        # The clusters of a deleted file are free space now; leaving the info
+        # sector count stale makes fsck.fat report "Free cluster summary wrong".
+        self._update_free_count()
 
     def _update_free_count(self):
         """Recompute the cluster bookkeeping in the FAT32 info sector (the
@@ -320,22 +344,49 @@ class FatFS:
             sec[492:496] = struct.pack("<I", highest)
         self._write_sector(info_sector, bytes(sec))
 
-    def _dir_free_slot(self, dir_cluster):
-        for cluster in self.cluster_chain(dir_cluster):
+    def _dir_free_slot(self, dir_cluster, nbytes=32):
+        """Byte offset of `nbytes` of consecutive free directory slots.
+
+        New entries go at the end-of-directory marker. The run must not cross a
+        cluster boundary: the directory's clusters need not be contiguous on
+        disk. When the tail of the last cluster is too small, it is filled with
+        deleted (0xE5) entries - so readers keep scanning instead of stopping
+        at a 0x00 marker - and the directory is extended by a fresh cluster.
+        """
+        chain = self.cluster_chain(dir_cluster)
+        for cluster in chain:
             sector_data = self.read_cluster(cluster)
+            base = self.base + self._cluster_to_sector(cluster) * self.byts_per_sec
             for i in range(0, self.cluster_size, 32):
                 if sector_data[i] == 0x00:
-                    return self.base + self._cluster_to_sector(cluster) * self.byts_per_sec + i
-        # Directory has no free slot: extend its chain with a fresh cluster.
-        chain = self.cluster_chain(dir_cluster)
+                    if i + nbytes <= self.cluster_size:
+                        return base + i
+                    filler = bytearray(self.cluster_size - i)
+                    for j in range(0, len(filler), 32):
+                        filler[j] = 0xE5
+                    self.stream.seek(base + i)
+                    self.stream.write(bytes(filler))
+                    break
         new = self.free_clusters(1)[0]
         self._set_fat_entry(chain[-1], new)
         self._set_fat_entry(new, FAT_SIZE_16)
+        self.write_cluster(new, bytes(self.cluster_size))
         return self.base + self._cluster_to_sector(new) * self.byts_per_sec
 
+    @staticmethod
+    def _fat_timestamp(now=None):
+        """(time, date) words in FAT format for the local time."""
+        t = time.localtime(now)
+        fat_time = (t.tm_hour << 11) | (t.tm_min << 5) | (t.tm_sec // 2)
+        fat_date = (max(t.tm_year - 1980, 0) << 9) | (t.tm_mon << 5) | t.tm_mday
+        return fat_time, fat_date
+
     def _create_entry(self, parent_cluster, name, is_dir):
-        slot = self._dir_free_slot(parent_cluster)
-        sfn = self._make_sfn(parent_cluster, name)
+        sfn_name = self._make_sfn(parent_cluster, name)
+        needs_lfn = name.lower() != sfn_name.lower() or len(name) > 8
+        nbytes = 32 * (1 + ((len(name) + 12) // 13 if needs_lfn else 0))
+        slot = self._dir_free_slot(parent_cluster, nbytes)
+        sfn = sfn_name
         sfn_bytes = bytearray(11)
         if "." in sfn:
             base, ext = sfn.split(".", 1)
@@ -347,7 +398,7 @@ class FatFS:
         entries = []
         # Always attach an LFN entry for names we write (they are all lowercase
         # long names such as knulli.device / extlinux.conf).
-        if name.lower() != sfn.lower() or len(name) > 8:
+        if needs_lfn:
             chk = lfn_checksum(sfn_bytes)
             n = len(name)
             blocks = (n + 12) // 13
@@ -359,11 +410,17 @@ class FatFS:
                 entry[0] = (k + 1) | (0x40 if k == blocks - 1 else 0)
                 entry[11] = 0x0F  # VFAT LFN attribute
                 entry[13] = chk
-                chars = list(name[k * 13:(k + 1) * 13])
-                chars = chars + ["\x00"] * (13 - len(chars))
+                # A name that does not fill its last 13-character block ends
+                # with one 0x0000 and is padded with 0xFFFF (VFAT spec). Windows
+                # rejects a long name padded with zeros and falls back to the
+                # 8.3 name - that is how knulli.env became KNULLI.ENV.
+                codes = [ord(ch) for ch in name[k * 13:(k + 1) * 13]]
+                if len(codes) < 13:
+                    codes.append(0x0000)
+                codes += [0xFFFF] * (13 - len(codes))
                 positions = [1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30]
-                for pos, ch in zip(positions, chars):
-                    struct.pack_into("<H", entry, pos, ord(ch))
+                for pos, code in zip(positions, codes):
+                    struct.pack_into("<H", entry, pos, code)
                 entries.append(bytes(entry))
         entries.append(sfn_bytes + bytearray(21))
         total = len(entries) * 32
@@ -397,13 +454,17 @@ class FatFS:
         short_off = slot + (total - 32)
         entry32 = bytearray(32)
         entry32[0:11] = sfn_bytes
-        entry32[11] = 0x10 if is_dir else 0x00
+        entry32[11] = 0x10 if is_dir else 0x20  # directory / archive
+        fat_time, fat_date = self._fat_timestamp()
+        struct.pack_into("<HH", entry32, 14, fat_time, fat_date)  # created
+        struct.pack_into("<H", entry32, 18, fat_date)              # accessed
+        struct.pack_into("<HH", entry32, 22, fat_time, fat_date)  # modified
         entry32[20:22] = struct.pack("<H", (first >> 16) & 0xFFFF)
         entry32[26:28] = struct.pack("<H", first & 0xFFFF)
         entry32[28:32] = struct.pack("<I", 0)
         self.stream.seek(short_off)
         self.stream.write(bytes(entry32))
-        return DirEntry(short_off, sfn.lower(), name, 0x08 if is_dir else 0, first, 0)
+        return DirEntry(short_off, sfn.lower(), name, 0x10 if is_dir else 0x20, first, 0)
 
     def _update_file(self, parent_cluster, entry, data):
         need = max(1, (len(data) + self.cluster_size - 1) // self.cluster_size)

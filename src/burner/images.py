@@ -188,7 +188,7 @@ def local_images(directory):
             continue
         if not entry.startswith("knulli"):
             continue
-        path = os.path.join(directory, entry)
+        path = os.path.abspath(os.path.join(directory, entry))
         chip, device, universal, codename, date = classify_asset(entry)
         out.append({
             "name": entry,
@@ -235,31 +235,36 @@ def download_image(url, dest, expected=None, size_hint=None, progress=None):
     if start:
         req.add_header("Range", f"bytes={start}-")
     resp = urllib.request.urlopen(req, timeout=60)
-    content_len = int(resp.headers.get("Content-Length") or 0)
-    partial = resp.status == 206
-    full_total = start + content_len if partial else content_len
+    try:
+        content_len = int(resp.headers.get("Content-Length") or 0)
+        partial = resp.status == 206
+        full_total = start + content_len if partial else content_len
 
-    if not partial and start:
-        # Server ignored the Range header: skip the bytes we already have.
-        skipped = 0
-        while skipped < start:
-            block = resp.read(min(1024 * 1024, start - skipped))
-            if not block:
-                break
-            skipped += len(block)
+        if not partial and start:
+            # Server ignored the Range header: skip the bytes we already have.
+            skipped = 0
+            while skipped < start:
+                block = resp.read(min(1024 * 1024, start - skipped))
+                if not block:
+                    break
+                skipped += len(block)
 
-    downloaded = start
-    with open(part, "ab") as out:
-        while True:
-            chunk = resp.read(1024 * 1024)
-            if not chunk:
-                break
-            out.write(chunk)
-            if hasher:
-                hasher.update(chunk)
-            downloaded += len(chunk)
-            if progress:
-                progress(downloaded, full_total)
+        downloaded = start
+        with open(part, "ab") as out:
+            while True:
+                chunk = resp.read(1024 * 1024)
+                if not chunk:
+                    break
+                out.write(chunk)
+                if hasher:
+                    hasher.update(chunk)
+                downloaded += len(chunk)
+                if progress:
+                    progress(downloaded, full_total)
+    finally:
+        # Windows refuses to delete or replace a file whose handle is still open,
+        # so the response must be closed before os.replace.
+        resp.close()
 
     if expected and hasher.hexdigest() != expected[1]:
         os.remove(part)

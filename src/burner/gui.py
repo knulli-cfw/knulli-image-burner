@@ -12,6 +12,8 @@ import os
 import signal
 import subprocess
 import sys
+import tempfile
+import time
 
 from PySide6.QtCore import QEvent, QPoint, QThread, Signal, QTimer, Qt
 from PySide6.QtGui import QColor, QPalette, QPixmap
@@ -30,11 +32,20 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .devices import MAX_DEFAULT_SIZE, list_devices, mounted_devices_for
-from .elevate import elevation_command, is_root, needs_elevation, run_flash
+from .devices import MAX_DEFAULT_SIZE, device_label, list_devices, mounted_devices_for
+from .elevate import (
+    elevated_popen,
+    elevation_command,
+    is_root,
+    iter_child_output,
+    needs_elevation,
+    run_flash,
+)
 from .images import DEFAULT_CACHE_DIR, list_release_images, local_images, version_label
 from .models import DEVICE_CATALOG, H700_DEVICES, SELECT, architecture
+from .platform import is_linux, is_windows
 from .cli import MIN_CARD_BYTES, human
+from .rawio import is_block_device
 
 
 def base_command(*subcmd):
@@ -44,15 +55,17 @@ def base_command(*subcmd):
     return [sys.executable, "-m", "burner.cli", *subcmd]
 
 
-def build_command(image, target, model, verify, countdown):
+def build_command(image, target, model, verify, countdown, cancel_file=None):
     """CLI invocation for the flash worker (file vs device aware)."""
     cmd = base_command("flash",
         "--image", image,
-        "--target-file" if not target.startswith("/dev/") else "--target",
+        "--target-file" if not is_block_device(target) else "--target",
         target,
         "--countdown", str(countdown),
         "--progress-json",
     )
+    if cancel_file:
+        cmd += ["--cancel-file", cancel_file]
     if model and model != SELECT:
         cmd += ["--model", model]
     if not verify:
@@ -124,7 +137,7 @@ H700_SLUGS = {slug for slug, _label, _cls, _logo in H700_DEVICES}
 def default_theme():
     """Linux has no desktop theme to inherit, so default to dark there; macOS
     and Windows already follow the OS dark/light setting through Qt."""
-    if sys.platform.startswith("linux"):
+    if is_linux():
         return "dark"
     return "system"
 
@@ -134,7 +147,7 @@ def apply_theme(app, theme=None):
     widget (and adaptive_gray) picks up the right tones."""
     name = theme or os.environ.get("KNULLI_BURNER_THEME") or default_theme()
     if name not in ("dark", "light"):
-        return app  # "system": leave Qt's own palette alone
+        return "system"  # leave Qt's own palette alone
     pal = app.palette()
     for role, colour in (DARK_THEME if name == "dark" else LIGHT_THEME).items():
         pal.setColor(role, colour)
@@ -309,35 +322,54 @@ class FlashWorker(QThread):
     phase = Signal(str)
     finished = Signal(bool, str)
 
-    def __init__(self, cmd, elevate, password=None):
+    def __init__(self, cmd, elevate, password=None, cancel_file=None):
         super().__init__()
         self.cmd = cmd
         self.elevate = elevate
         self.password = password
+        # Cancel is a sentinel file, not a signal: Windows cannot deliver Ctrl-C
+        # to another process, and the elevated write is not a child of the GUI.
+        self.cancel_file = cancel_file or os.path.join(
+            tempfile.gettempdir(),
+            f"knulli-burner-cancel-{os.getpid()}-{time.time_ns()}.txt",
+        )
         self.proc = None
         self.cancelled = False
 
     def run(self):
-        cmd = elevation_command(self.cmd, prefer_password=bool(self.password)) if self.elevate else self.cmd
-        use_stdin = bool(self.password) and "-S" in cmd
+        cmd = list(self.cmd)
+        if "--progress-json" in cmd:
+            cmd += ["--cancel-file", self.cancel_file]
+        output_file = None
         try:
-            from .elevate import child_env
+            if self.elevate and is_windows():
+                # Start-Process -Verb RunAs shows the UAC prompt but detaches the
+                # child's console; its stdout is tail-read from a redirect file
+                # so the progress bar and phase labels still work. The child is
+                # already administrator, so it is told not to prompt again.
+                proc, output_file = elevated_popen(
+                    cmd, env={"KNULLI_BURNER_ELEVATED": "1"}
+                )
+            else:
+                cmd = elevation_command(cmd, prefer_password=bool(self.password)) if self.elevate else cmd
+                use_stdin = bool(self.password) and "-S" in cmd
+                from .elevate import child_env
 
-            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
-                                    stderr=subprocess.STDOUT, text=True,
-                                    env=child_env(),
-                                    stdin=subprocess.PIPE if use_stdin else None)
+                proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                                        stderr=subprocess.STDOUT, text=True,
+                                        env=child_env(),
+                                        stdin=subprocess.PIPE if use_stdin else None)
+                if use_stdin:
+                    try:
+                        proc.stdin.write(self.password + "\n")
+                        proc.stdin.close()
+                    except OSError:
+                        pass
         except OSError as exc:
             self.finished.emit(False, f"could not start flash: {exc}")
             return
-        if use_stdin:
-            try:
-                proc.stdin.write(self.password + "\n")
-                proc.stdin.close()
-            except OSError:
-                pass
         self.proc = proc
-        for line in proc.stdout:
+        for line in iter_child_output(proc, output_file):
             line = line.rstrip()
             if line.startswith("PROGRESS "):
                 parts = line.split()
@@ -372,12 +404,27 @@ class FlashWorker(QThread):
         self.finished.emit(code == 0, f"exit code {code}")
 
     def interrupt(self):
-        """Send Ctrl-C semantics to the child. During verification this skips
-        the read-back check but still applies the model pin; during the flash
-        it stops the write (partial card, recoverable by re-flashing)."""
-        if self.proc and self.proc.poll() is None:
-            self.cancelled = True
-            self.proc.send_signal(signal.SIGINT)
+        """Ask the child to stop. During verification this skips the read-back
+        check but still applies the model pin; during the flash it stops the
+        write (partial card, recoverable by re-flashing).
+
+        A sentinel file is used rather than a signal: on Windows Ctrl-C cannot
+        be delivered to another process, and when the write is elevated the
+        actual flash runs in a UAC child that is not a child of this process at
+        all.
+        """
+        self.cancelled = True
+        if self.cancel_file:
+            try:
+                with open(self.cancel_file, "w") as fh:
+                    fh.write("cancel")
+            except OSError:
+                pass
+        if self.proc and self.proc.poll() is None and not is_windows():
+            try:
+                self.proc.send_signal(signal.SIGINT)
+            except (ValueError, OSError):
+                self.proc.terminate()
 
 
 class MainWindow(QMainWindow):
@@ -396,6 +443,9 @@ class MainWindow(QMainWindow):
         self._selected_signature = None
         self._worker = None
         self._done_bytes = 0
+        # Consecutive polls in which a selected device has been missing; a single
+        # miss is usually a transient enumeration failure, not a removed card.
+        self._miss_counts = {}
 
         layout = QVBoxLayout()
         central = QWidget()
@@ -663,7 +713,7 @@ class MainWindow(QMainWindow):
         self.device_combo.clear()
         for d in self.devices:
             self.device_combo.addItem(
-                f"{d['path']} — {d['name']} ({human(d['size'])})", d["path"]
+                f"{d['path']} — {device_label(d)} ({human(d['size'])})", d["path"]
             )
         if selected:
             idx = self.device_combo.findData(selected)
@@ -794,9 +844,19 @@ class MainWindow(QMainWindow):
         swap = removed = False
         if selected_path:
             if selected_path not in new:
+                # One empty/short Get-Disk pass (PowerShell hiccup, a reader that
+                # momentarily reports size 0) is far more common than the card
+                # physically vanishing, so require two consecutive misses before
+                # declaring it gone - otherwise a flash is aborted for nothing.
+                self._miss_counts[selected_path] = \
+                    self._miss_counts.get(selected_path, 0) + 1
+                if self._miss_counts[selected_path] < 2:
+                    return  # keep the selection and the list as they are
                 removed = True
-            elif self._signature(old.get(selected_path)) != self._signature(new[selected_path]):
-                swap = True
+            else:
+                self._miss_counts[selected_path] = 0
+                if self._signature(old.get(selected_path)) != self._signature(new[selected_path]):
+                    swap = True
 
         if swap or removed:
             self.devices = fresh
@@ -834,10 +894,13 @@ class MainWindow(QMainWindow):
         extra = ""
         if d["size"] < MIN_CARD_BYTES:
             extra = "  ⚠ below 16 GB minimum"
-        self.device_info.setText(f"{d['path']}  {d['name']}  {human(d['size'])}  removable={d['removable']}{extra}")
+        kind = d.get("kind") or d.get("bus") or ("removable" if d["removable"] else "fixed")
+        self.device_info.setText(
+            f"{d['path']}  {device_label(d)}  {human(d['size'])}  {kind}{extra}"
+        )
         self._apply_minimum_size()
         # Only offer unmounting for the selected device — never others.
-        mounts = mounted_devices_for(d["path"]) if sys.platform.startswith("linux") else []
+        mounts = mounted_devices_for(d["path"])
         self.unmount_button.setEnabled(bool(mounts))
         self.unmount_button.setText(
             "Unmount target partitions" if mounts else "Target not mounted"
@@ -849,9 +912,11 @@ class MainWindow(QMainWindow):
             return
         cmd = base_command("unmount", "--device", target)
         # diskutil/umount normally work unprivileged for user-owned volumes;
-        # fall back to elevation only if the plain attempt fails.
+        # fall back to elevation only if the plain attempt fails. On Windows the
+        # CLI raises its own UAC prompt (there is no pipable sudo), so the
+        # retry would ask the user twice.
         lines = list(run_flash(cmd, elevate=False))
-        if any(line.startswith("EXIT 1") for line in lines):
+        if not is_windows() and any(line.startswith("EXIT 1") for line in lines):
             lines = list(run_flash(cmd, elevate=True))
         for line in lines:
             self._log(line.rstrip())
@@ -868,6 +933,11 @@ class MainWindow(QMainWindow):
             self._log("no target device selected")
             return
         image = asset.get("path") or asset.get("url")
+        # Paths are handed to a process that does not share this window's working
+        # directory (the elevated child started by Start-Process), so they must be
+        # absolute before the countdown starts.
+        if image and not image.startswith(("http://", "https://")):
+            image = os.path.abspath(image)
         # The board model comes from the device selected above; generic/universal
         # non-H700 builds are flashed without a pin.
         model = self._pin_model(asset)
@@ -879,7 +949,7 @@ class MainWindow(QMainWindow):
 
         # Re-scan right before flashing: the card may have been swapped since
         # the countdown started.
-        if self._scan_enabled and target.startswith("/dev/"):
+        if self._scan_enabled and is_block_device(target):
             fresh = self._scanner()
             current = next((d for d in fresh if d["path"] == target), None)
             if current is None:
@@ -903,25 +973,36 @@ class MainWindow(QMainWindow):
 
         # The dialog already enforced the countdown; the CLI should write
         # immediately so the wait is not doubled.
-        cmd = build_command(image, target, model, verify, 0)
+        import tempfile
+
+        self._cancel_file = os.path.join(
+            tempfile.gettempdir(),
+            f"knulli-burner-cancel-{os.getpid()}-{int(time.time() * 1000)}.txt",
+        )
+        cmd = build_command(image, target, model, verify, 0, self._cancel_file)
         elevate = needs_elevation(target) and not is_root()
         password = None
         if elevate:
             import shutil
 
-            if shutil.which("sudo"):
+            if is_windows():
+                # Windows has no pipable sudo: the CLI re-runs itself through
+                # the UAC prompt, so no password is collected here.
+                self._log("the write needs administrator rights; accept the "
+                          "Windows elevation prompt when it appears")
+            elif shutil.which("sudo"):
                 pdialog = PasswordDialog(target)
                 if pdialog.exec() != QDialog.Accepted:
                     # On macOS the osascript fallback still offers the native
                     # system password dialog; on Linux cancel outright.
-                    if not sys.platform.startswith("linux"):
+                    if not is_linux():
                         self._log(
                             "no password entered; using the macOS admin prompt instead")
                     else:
                         self._log("flash cancelled (no privileges)")
                         return
                 password = pdialog.password or None
-                if not password and sys.platform.startswith("linux"):
+                if not password and is_linux():
                     self._log("no password entered; trying cached sudo")
             self._log("requesting elevated privileges for the write")
         self.progress.setValue(0)
@@ -934,7 +1015,7 @@ class MainWindow(QMainWindow):
         self.phase = "countdown"
         self._flashing = True
         self._flash_target = target
-        self._worker = FlashWorker(cmd, elevate, password)
+        self._worker = FlashWorker(cmd, elevate, password, self._cancel_file)
         self._worker.progress.connect(self._on_progress)
         self._worker.log_line.connect(self._log)
         self._worker.phase.connect(self._on_phase)
@@ -1016,6 +1097,13 @@ class MainWindow(QMainWindow):
     def _on_finished(self, ok, message):
         self._flashing = False
         self._flash_target = None
+        cancel_file = getattr(self, "_cancel_file", None)
+        if cancel_file:
+            try:
+                os.remove(cancel_file)
+            except OSError:
+                pass
+            self._cancel_file = None
         self.flash_button.setEnabled(True)
         self.cancel_button.setEnabled(False)
         self.cancel_button.setText("Cancel")

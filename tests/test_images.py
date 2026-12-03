@@ -46,6 +46,26 @@ def test_version_label():
         "Knulli Dev Preview (Internal)"
 
 
+def test_local_images_paths_are_absolute():
+    """The GUI hands the image path to the elevated flash child, which does not
+    inherit the GUI's working directory, so a relative --local-dir must still
+    yield absolute paths."""
+    with tempfile.TemporaryDirectory() as tmp:
+        with open(os.path.join(tmp, "knulli-h700-universal-20261201.img"), "wb") as fh:
+            fh.write(b"x")
+        original = os.getcwd()
+        os.chdir(tmp)
+        try:
+            found = local_images("knulli-images")  # does not exist -> []
+            assert found == []
+            imgs = local_images(".")
+            assert len(imgs) == 1
+            assert os.path.isabs(imgs[0]["path"])
+            assert os.path.exists(imgs[0]["path"])
+        finally:
+            os.chdir(original)
+
+
 def test_local_images_and_sidecar():
     with tempfile.TemporaryDirectory() as tmp:
         data = b"hello knulli\n"

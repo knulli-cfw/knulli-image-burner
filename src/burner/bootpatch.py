@@ -18,10 +18,16 @@ than corrupting neighbouring partitions.
 from __future__ import annotations
 
 import re
+import struct
 
-from .fatfs import FatError, FatFS
+from .fatfs import FAT32_MARKER, FatError, FatFS
 from .gpt import find_boot_fat
 from .models import logo_for
+
+# Windows mounts the boot FAT after we release the locks and allocates its own
+# clusters there (the "System Volume Information" folder). A handful of clusters
+# of drift between the info sector and the FAT is therefore expected.
+OS_DRIFT_CLUSTERS = 64
 
 
 def _write_pin_file(fs, path, data, warnings):
@@ -85,6 +91,97 @@ def patch_boot_partition(stream, model_slug, base=None, size=None):
         "model": model_slug,
         "warnings": warnings,
     }
+
+
+def verify_boot_partition(stream, base=None, size=None, model=None):
+    """Self-check a (patched) boot FAT without an external FAT checker.
+
+    Windows has no `fsck.vfat`/`fsck_msdos`, so the assertions that used to
+    depend on the platform checker are done here instead: the boot sector and
+    info sector signatures, the info-sector free-cluster count, and that every
+    cluster of every pin file lies inside the partition. Returns
+    {"ok": bool, "problems": [...], "free": int, "expected": int}.
+    """
+    if base is not None or size is not None:
+        boot = {"name": "boot", "offset": base or 0, "size": size or 0}
+    else:
+        boot = find_boot_fat(stream)
+    fs = FatFS(stream, base=boot["offset"], size=boot["size"] or None)
+    problems = []
+    notes = []
+
+    boot_sector = fs._read_sector(0)
+    if boot_sector[510:512] != b"\x55\xAA":
+        problems.append("boot sector signature 0x55AA missing")
+    if boot_sector[66] != 0x29:
+        problems.append("extended BPB signature 0x29 missing")
+
+    info_sector = struct.unpack_from("<H", boot_sector, 48)[0]
+    free = expected = None
+    if info_sector:
+        info = fs._read_sector(info_sector)
+        if info[0:4] != b"RRaA":
+            problems.append(f"info sector at {info_sector} is missing the 'RRaA' magic")
+        else:
+            free = struct.unpack("<I", info[488:492])[0]
+            # Count the allocated entries straight out of the FAT already held in
+            # memory: on a 5 GiB boot partition that is 1.3 million entries, and
+            # re-reading a sector per entry would take minutes.
+            entries = memoryview(fs.fat).cast("I")[: fs.total_clusters]
+            used = sum(1 for entry in entries[2:] if entry)
+            expected = fs.total_clusters - 2 - used
+            if free != expected:
+                # Windows mounts the boot FAT as soon as the write locks are
+                # released and allocates its own clusters there (the "System
+                # Volume Information" folder), without keeping the info sector
+                # up to date. A small drift is therefore normal; a larger one
+                # means the FAT really is inconsistent.
+                drift = expected - free
+                if abs(drift) <= OS_DRIFT_CLUSTERS:
+                    notes.append(
+                        f"info sector free count is {free}, the FAT implies {expected} "
+                        f"(Windows allocated {drift} clusters after the flash)"
+                    )
+                else:
+                    problems.append(
+                        f"info sector free-cluster count is {free}, should be {expected}"
+                    )
+    else:
+        problems.append("boot sector does not point at an info sector")
+
+    last_cluster = fs.total_clusters - 1
+    for path, required in (("knulli.device", True), ("knulli.env", True),
+                           ("extlinux/extlinux.conf", False)):
+        entry = fs.find(path)
+        if entry is None:
+            if required:
+                problems.append(f"{path} is not present on the boot partition")
+            else:
+                notes.append(f"{path} is absent (device-specific build)")
+            continue
+        chain = fs.cluster_chain(entry.cluster)
+        if any(c > last_cluster for c in chain):
+            problems.append(f"{path} has a cluster chain outside the partition")
+        if entry.size and not chain:
+            problems.append(f"{path} is non-empty but has no data clusters")
+
+    for copy in range(fs.num_fats):
+        start = fs.base + (fs.reserved + copy * fs.fat_size) * fs.byts_per_sec
+        stream.seek(start)
+        head = stream.read(8)
+        if len(head) < 8 or struct.unpack("<II", head)[0] < FAT32_MARKER:
+            problems.append(f"FAT copy {copy} has no cluster-0 reserved entry")
+
+    if model:
+        try:
+            device = fs.read_file("knulli.device").decode("utf-8").strip()
+            if device != model:
+                problems.append(f"knulli.device reads {device!r}, expected {model!r}")
+        except Exception as exc:
+            problems.append(f"could not read knulli.device: {exc}")
+
+    return {"ok": not problems, "problems": problems, "notes": notes,
+           "free": free, "expected": expected, "boot_partition": boot}
 
 
 def show_boot_partition_state(stream, base=None, size=None):
