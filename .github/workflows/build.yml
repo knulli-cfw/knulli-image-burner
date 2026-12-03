@@ -1,0 +1,46 @@
+name: knulli-image-burner builds
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e ".[gui,dev]"
+      - run: QT_QPA_PLATFORM=offscreen pytest tests/
+      - run: QT_QPA_PLATFORM=offscreen python -m burner.cli gui --selftest
+
+  build:
+    needs: test
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e ".[gui]" pyinstaller
+      - name: Build binary
+        run: |
+          pyinstaller --onefile --name knulli-burner \
+            --hidden-import burner.gui --paths src entry.py
+      - name: Smoke test binary
+        run: |
+          ./dist/knulli-burner models
+          ./dist/knulli-burner gui --selftest
+        shell: bash
+      - name: Smoke test binary (Windows)
+        if: matrix.os == 'windows-latest'
+        run: dist\knulli-burner.exe models
+      - uses: actions/upload-artifact@v4
+        with:
+          name: knulli-burner-${{ matrix.os }}
+          path: dist/knulli-burner*

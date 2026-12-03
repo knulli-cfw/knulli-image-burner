@@ -1,0 +1,32 @@
+# Local virtual environment
+.venv/
+venv/
+
+# Python caches and packaging artifacts
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+
+# PyInstaller output (rebuild with: pyinstaller knulli-burner.spec)
+build/
+dist/
+
+# Card images and test artifacts — never commit multi-GB images
+*.img
+*.img.gz
+*.bin
+*.part
+
+# Generated test reports (regenerate with: tools/test_report.py)
+reports/
+
+# Dev implementation docs
+devel_docs/
+
+# macOS cruft
+.DS_Store
+
+# Local device dumps / scratch
+*.dmp
+scratch/
