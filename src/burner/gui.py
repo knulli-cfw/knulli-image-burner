@@ -94,7 +94,8 @@ PHASE_LABELS = {
 HOVER_DELAY_MS = 1500
 
 # Smallest the window can be dragged to: the controls need this much room.
-MIN_WINDOW_WIDTH = 560
+# 624 px is exactly the fixed grid (210+260+86 + spacing) plus margins.
+MIN_WINDOW_WIDTH = 624
 MIN_WINDOW_HEIGHT = 420
 
 # The bug mark in the header sits on its own dark circular badge. The badge is
@@ -117,6 +118,8 @@ GHOST_BUTTON_WIDTH = 86
 UNMOUNT_BUTTON_WIDTH = 96
 ROW_SPACING = 10
 TARGET_COMBO_WIDTH = BOARD_COMBO_WIDTH + IMAGE_COMBO_WIDTH - UNMOUNT_BUTTON_WIDTH
+# Combos and buttons share one height so every row sits on a single line.
+FIELD_HEIGHT = 38
 
 # Compositors like labwc carry no theme service for Qt, so on Linux there is
 # nothing to inherit and the app has to pick its own palette. The accent is the
@@ -486,12 +489,17 @@ class MainWindow(QMainWindow):
         layout.addWidget(self._header(logo))
 
         # ── Board & image: one header, board + release + Refresh on one row ──
-        layout.addWidget(self._section_label("Board & image"))
+        # Each section keeps its label tight against its controls (5 px), while
+        # the top-level layout spaces whole sections apart.
+        board_sec = QVBoxLayout()
+        board_sec.setContentsMargins(0, 0, 0, 0)
+        board_sec.setSpacing(5)
+        board_sec.addWidget(self._section_label("Board & image"))
         self.handset_combo = QComboBox()
-        self.handset_combo.setFixedWidth(BOARD_COMBO_WIDTH)
+        self.handset_combo.setFixedSize(BOARD_COMBO_WIDTH, FIELD_HEIGHT)
         self.handset_combo.setStyleSheet(self._field_style())
         self.version_combo = QComboBox()
-        self.version_combo.setFixedWidth(IMAGE_COMBO_WIDTH)
+        self.version_combo.setFixedSize(IMAGE_COMBO_WIDTH, FIELD_HEIGHT)
         self.version_combo.setStyleSheet(self._field_style())
         self.refresh_images_button = self._ghost_button("Refresh", GHOST_BUTTON_WIDTH)
         img_row = QHBoxLayout()
@@ -500,7 +508,7 @@ class MainWindow(QMainWindow):
         img_row.addWidget(self.version_combo)
         img_row.addWidget(self.refresh_images_button)
         img_row.addStretch(1)
-        layout.addLayout(img_row)
+        board_sec.addLayout(img_row)
 
         # Summary of the selection: SoC, the exact file that will be written and
         # the release it came from — three short lines, never one long one.
@@ -509,7 +517,8 @@ class MainWindow(QMainWindow):
         self.summary_label = QLabel("Select a device and version")
         self.summary_label.setWordWrap(True)
         self.summary_label.setStyleSheet(self._summary_style())
-        layout.addWidget(self.summary_label)
+        board_sec.addWidget(self.summary_label)
+        layout.addLayout(board_sec)
 
         # Floating hover tooltip (frameless Tool window, so it floats over the UI
         # instead of being inline text).
@@ -530,9 +539,12 @@ class MainWindow(QMainWindow):
         # duplicate it and could disagree with the image being flashed.
 
         # ── Target card: combo long enough that Rescan/Unmount end under Refresh ──
-        layout.addWidget(self._section_label("Target card"))
+        target_sec = QVBoxLayout()
+        target_sec.setContentsMargins(0, 0, 0, 0)
+        target_sec.setSpacing(5)
+        target_sec.addWidget(self._section_label("Target card"))
         self.device_combo = QComboBox()
-        self.device_combo.setFixedWidth(TARGET_COMBO_WIDTH)
+        self.device_combo.setFixedSize(TARGET_COMBO_WIDTH, FIELD_HEIGHT)
         self.device_combo.setStyleSheet(self._field_style())
         self.refresh_devices_button = self._ghost_button("Rescan", GHOST_BUTTON_WIDTH)
         self.unmount_button = self._ghost_button("Unmount", UNMOUNT_BUTTON_WIDTH)
@@ -543,31 +555,25 @@ class MainWindow(QMainWindow):
         dev_row.addWidget(self.refresh_devices_button)
         dev_row.addWidget(self.unmount_button)
         dev_row.addStretch(1)
-        layout.addLayout(dev_row)
+        target_sec.addLayout(dev_row)
         self.device_info = QLabel("no target selected")
         self.device_info.setStyleSheet(f"font-size: 10px; color: {self._ui['muted']};")
-        layout.addWidget(self.device_info)
+        target_sec.addWidget(self.device_info)
+        layout.addLayout(target_sec)
 
-        # ── Options: "All drives" and "Verify written data" share one line ──
+        # ── Options + actions on one row: toggles left, Flash/Cancel flush right.
+        # No inline safety line: the confirmation popup Flash opens already
+        # states what will happen. ──
         self.show_all_check.setToolTip("Show external drives larger than 256 GB")
         self.show_all_check.setStyleSheet(self._checkbox_style(self._ui["muted"]))
         self.verify_box = QCheckBox("Verify written data")
         self.verify_box.setChecked(True)
         self.verify_box.setStyleSheet(
             self._checkbox_style(pal.color(QPalette.WindowText).name()))
-        opts_row = QHBoxLayout()
-        opts_row.setSpacing(16)
-        opts_row.addWidget(self.show_all_check)
-        opts_row.addWidget(self.verify_box)
-        opts_row.addStretch(1)
-        layout.addLayout(opts_row)
-
-        # ── Actions: Flash then Cancel, left aligned. No inline safety line: the
-        # confirmation popup that Flash opens already states what will happen. ──
         accent = pal.color(QPalette.Highlight)
         flash_fg = "#171A0F" if accent.lightness() > 50 else "#FFFFFF"
         self.flash_button = QPushButton("Flash")
-        self.flash_button.setFixedSize(150, 40)
+        self.flash_button.setFixedSize(150, FIELD_HEIGHT)
         self.flash_button.setStyleSheet(f"""QPushButton {{
             background: {accent.name()}; color: {flash_fg}; border: none;
             border-radius: 10px; font-size: 13.5px; font-weight: 700;
@@ -577,12 +583,14 @@ class MainWindow(QMainWindow):
         # verification" mid-operation and must never clip.
         self.cancel_button = self._ghost_button("Cancel")
         self.cancel_button.setEnabled(False)
-        action_row = QHBoxLayout()
-        action_row.setSpacing(12)
-        action_row.addWidget(self.flash_button)
-        action_row.addWidget(self.cancel_button)
-        action_row.addStretch(1)
-        layout.addLayout(action_row)
+        opts_row = QHBoxLayout()
+        opts_row.setSpacing(12)
+        opts_row.addWidget(self.show_all_check)
+        opts_row.addWidget(self.verify_box)
+        opts_row.addStretch(1)
+        opts_row.addWidget(self.flash_button)
+        opts_row.addWidget(self.cancel_button)
+        layout.addLayout(opts_row)
 
         # Stage label left, percentage right, thin accent bar below: macOS Qt
         # styles render progress bars thin and textless, so the numbers live in
@@ -623,6 +631,9 @@ class MainWindow(QMainWindow):
         self.log.setReadOnly(True)
         self.log.setVisible(False)
         layout.addWidget(self.log)
+        # The stretch keeps sections tight at the top instead of the layout
+        # spreading every row apart when the window is taller than needed.
+        layout.addStretch(1)
         self._details_open = False
         self._last_log_line = ""
         self.details_toggle.clicked.connect(self._toggle_details)
@@ -718,7 +729,7 @@ class MainWindow(QMainWindow):
     def _ghost_button(self, text, width=None):
         """Secondary buttons (Refresh, Rescan, Unmount, Cancel): outlined, not filled."""
         button = QPushButton(text)
-        button.setFixedHeight(38)
+        button.setFixedHeight(FIELD_HEIGHT)
         if width:
             button.setFixedWidth(width)
         button.setStyleSheet(f"""QPushButton {{
@@ -800,10 +811,20 @@ QCheckBox::indicator:checked {{ background: {self._ui['accent']}; border-color: 
 
     def _apply_minimum_size(self):
         """Qt will shrink a window until widgets start clipping; the control
-        stack's own height is the floor."""
+        stack's own height is the floor. Heights are exact because every field
+        has a fixed size (FIELD_HEIGHT), so the hint is the real minimum."""
         hint = self.centralWidget().layout().sizeHint()
-        self.setMinimumSize(max(MIN_WINDOW_WIDTH, hint.width() + 24),
-                            max(MIN_WINDOW_HEIGHT, hint.height() + 24))
+        self.setMinimumSize(max(MIN_WINDOW_WIDTH, hint.width() + 12),
+                            max(MIN_WINDOW_HEIGHT, hint.height() + 12))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        # Belt and braces: some compositors (notably labwc/Wayland) ignore the
+        # minimum-size hint, so clamp the window back up from inside.
+        floor = self.minimumSize()
+        if self.width() < floor.width() or self.height() < floor.height():
+            self.resize(max(self.width(), floor.width()),
+                        max(self.height(), floor.height()))
 
     def _hint_style(self):
         return f"font-size: 12px; color: {adaptive_gray(self.palette()).name()};"

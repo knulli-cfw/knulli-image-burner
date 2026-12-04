@@ -697,12 +697,39 @@ def test_options_toggles_share_one_line_with_small_text():
         style = box.styleSheet()
         assert "font-size: 10px" in style, style
         assert "QCheckBox::indicator" in style, style
-    # Flash is the primary button, Cancel follows it, both left aligned
+    # Flash and Cancel share the toggle row, pushed to the right edge
     assert win.flash_button.text() == "Flash"
     win.device_combo.setCurrentIndex(0)
     assert win.flash_button.isEnabled()
     assert not win.cancel_button.isEnabled()
-    assert win.flash_button.size().height() == 40
+
+
+def test_fields_and_buttons_all_share_one_height():
+    from burner.gui import FIELD_HEIGHT
+
+    app = get_app()
+    win = MainWindow(cache_dir="/nonexistent-cache", local_dirs=(), devices=[],
+                     auto_poll=False)
+    for widget in (win.handset_combo, win.version_combo, win.device_combo,
+                   win.refresh_images_button, win.refresh_devices_button,
+                   win.unmount_button, win.flash_button, win.cancel_button):
+        assert widget.height() == FIELD_HEIGHT, widget
+
+
+def test_window_shrink_is_clamped_to_the_floor():
+    """Even if the window manager ignores the minimum-size hint, the window
+    resizes itself back up rather than letting controls overlap."""
+    app = get_app()
+    win = MainWindow(cache_dir="/nonexistent-cache", local_dirs=(), devices=[],
+                     auto_poll=False)
+    win.show()
+    app.processEvents()
+    floor = win.minimumSize()
+    assert floor.width() >= MIN_WINDOW_WIDTH and floor.height() >= MIN_WINDOW_HEIGHT
+    win.resize(floor.width() - 150, floor.height() - 150)
+    app.processEvents()
+    assert win.width() >= floor.width() and win.height() >= floor.height()
+    win.close()
 
 
 def test_dark_theme_is_applied_and_follows_the_palette():
