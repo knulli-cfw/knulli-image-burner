@@ -639,37 +639,70 @@ def test_empty_progress_line_does_not_waste_a_row():
     assert win.progress_label.isHidden()
 
 
-def test_banner_is_shown_and_can_be_disabled():
+def test_logo_badge_is_shown_and_can_be_disabled():
+    from burner.gui import BADGE_LOGO
+
     app = get_app()
     win = MainWindow(cache_dir="/nonexistent-cache", local_dirs=(), devices=[],
                      auto_poll=False)
-    assert win.banner is not None, "knulli-banner.png should be picked up"
-    assert not win.banner.pixmap().isNull()
-    assert win.banner.pixmap().height() <= 150
+    assert win.logo is not None, "knulli-logo.png should be picked up"
+    assert not win.logo.pixmap().isNull()
+    # The bug mark is scaled to *fit* the circular badge: the wide logo must
+    # never be clipped by the 34 px circle.
+    assert win.logo.pixmap().width() <= BADGE_LOGO
+    assert win.logo.pixmap().height() <= BADGE_LOGO
 
     plain = MainWindow(cache_dir="/nonexistent-cache", local_dirs=(), devices=[],
-                       auto_poll=False, banner=False)
-    assert plain.banner is None
+                       auto_poll=False, logo=False)
+    assert plain.logo is None
 
     # a missing/typo'd path must not break the window
     broken = MainWindow(cache_dir="/nonexistent-cache", local_dirs=(), devices=[],
-                        auto_poll=False, banner="/no/such/banner.png")
-    assert broken.banner is None
+                        auto_poll=False, logo="/no/such/logo.png")
+    assert broken.logo is None
 
 
-def test_banner_scales_with_the_window_without_clipping():
+def test_target_row_right_edge_lines_up_under_refresh():
+    """The target row must end exactly where the board/image row does, so
+    Rescan/Unmount sit flush under Refresh."""
+    from burner.gui import (BOARD_COMBO_WIDTH, GHOST_BUTTON_WIDTH,
+                            IMAGE_COMBO_WIDTH, ROW_SPACING,
+                            TARGET_COMBO_WIDTH, UNMOUNT_BUTTON_WIDTH)
+
     app = get_app()
     win = MainWindow(cache_dir="/nonexistent-cache", local_dirs=(), devices=[],
                      auto_poll=False)
-    win.show()
-    app.processEvents()
-    for width in (win.minimumSize().width(), 900, 1400):
-        win.resize(width, win.minimumSize().height())
-        app.processEvents()
-        assert win.banner.width() <= win._content_width(), (
-            win.banner.width(), win._content_width())
-        assert win.banner.pixmap().height() <= 150
-    win.close()
+    board_row = (BOARD_COMBO_WIDTH + ROW_SPACING + IMAGE_COMBO_WIDTH
+                 + ROW_SPACING + GHOST_BUTTON_WIDTH)
+    target_row = (TARGET_COMBO_WIDTH + ROW_SPACING + GHOST_BUTTON_WIDTH
+                  + ROW_SPACING + UNMOUNT_BUTTON_WIDTH)
+    assert board_row == target_row, (board_row, target_row)
+    assert win.device_combo.width() == TARGET_COMBO_WIDTH
+    assert win.refresh_devices_button.width() == GHOST_BUTTON_WIDTH
+    assert win.unmount_button.width() == UNMOUNT_BUTTON_WIDTH
+
+
+def test_options_toggles_share_one_line_with_small_text():
+    app = get_app()
+    win = MainWindow(cache_dir="/nonexistent-cache", local_dirs=(), devices=[
+        {"path": "/dev/sdz", "name": "sdz", "size": 32 * 1024**3, "removable": True},
+    ], auto_poll=False)
+    assert win.show_all_check.text() == "All drives"
+    assert "256 GB" in win.show_all_check.toolTip()
+    assert win.verify_box.text() == "Verify written data"
+    assert win.verify_box.isChecked()
+    # 10 px text and an explicit indicator, otherwise an unchecked box under a
+    # stylesheet draws no square at all.
+    for box in (win.show_all_check, win.verify_box):
+        style = box.styleSheet()
+        assert "font-size: 10px" in style, style
+        assert "QCheckBox::indicator" in style, style
+    # Flash is the primary button, Cancel follows it, both left aligned
+    assert win.flash_button.text() == "Flash"
+    win.device_combo.setCurrentIndex(0)
+    assert win.flash_button.isEnabled()
+    assert not win.cancel_button.isEnabled()
+    assert win.flash_button.size().height() == 40
 
 
 def test_dark_theme_is_applied_and_follows_the_palette():

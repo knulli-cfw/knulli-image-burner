@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDialog,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QMainWindow,
@@ -31,6 +32,8 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+
+from . import __version__
 
 from .devices import MAX_DEFAULT_SIZE, device_label, list_devices, mounted_devices_for
 from .elevate import (
@@ -94,10 +97,26 @@ HOVER_DELAY_MS = 1500
 MIN_WINDOW_WIDTH = 560
 MIN_WINDOW_HEIGHT = 420
 
-# Brand banner across the top of the window. It is 2563x546 (4.7:1), so at the
-# minimum window width it renders as a ~136 px strip.
-BANNER_FILE = "knulli-banner.png"
-BANNER_MAX_HEIGHT = 150
+# The bug mark in the header sits on its own dark circular badge. The badge is
+# always dark — it is the logo's own background — so it reads the same in light
+# and dark themes. The logo is scaled to *fit* the circle (KeepAspectRatio), so
+# the wings are never clipped.
+LOGO_FILE = "knulli-logo.png"
+BADGE_BG = "#14161A"
+BADGE_BORDER = "#2E333A"
+BADGE_SIZE = 34          # px diameter of the dark circle
+BADGE_LOGO = 26          # px the bug mark is scaled to inside it
+HEADER_HEIGHT = 54
+
+# The board/image and target-card rows share a fixed grid so Rescan/Unmount end
+# exactly under Refresh's right edge:
+#   210 + 10 + 260 + 10 + 86  ==  374 + 10 + 86 + 10 + 96
+BOARD_COMBO_WIDTH = 210
+IMAGE_COMBO_WIDTH = 260
+GHOST_BUTTON_WIDTH = 86
+UNMOUNT_BUTTON_WIDTH = 96
+ROW_SPACING = 10
+TARGET_COMBO_WIDTH = BOARD_COMBO_WIDTH + IMAGE_COMBO_WIDTH - UNMOUNT_BUTTON_WIDTH
 
 # Compositors like labwc carry no theme service for Qt, so on Linux there is
 # nothing to inherit and the app has to pick its own palette. The accent is the
@@ -429,13 +448,13 @@ class FlashWorker(QThread):
 
 class MainWindow(QMainWindow):
     def __init__(self, cache_dir=DEFAULT_CACHE_DIR, local_dirs=(), devices=None,
-                 auto_poll=True, device_scanner=None, banner=None):
+                 auto_poll=True, device_scanner=None, logo=None):
         super().__init__()
         self.setWindowTitle("knulli image burner")
         self.cache_dir = cache_dir
         self.local_dirs = list(local_dirs)
         self._scanner = device_scanner or list_devices
-        self.show_all_check = QCheckBox("Show external drives larger than 256 GB")
+        self.show_all_check = QCheckBox("All drives")
         self.devices = devices if devices is not None else self._scan_devices()
         self._scan_enabled = device_scanner is not None or devices is None
         self._flashing = False
@@ -447,22 +466,41 @@ class MainWindow(QMainWindow):
         # miss is usually a transient enumeration failure, not a removed card.
         self._miss_counts = {}
 
+        pal = self.palette()
+        # Every flat style below is derived from the *applied* palette, so the
+        # same widgets look right on dark, light and system themes.
+        self._ui = {
+            "border": adaptive_gray(pal, 0.45).name(),
+            "muted": adaptive_gray(pal, 0.55).name(),
+            "accent": pal.color(QPalette.Highlight).name(),
+            "track": adaptive_gray(pal, 0.30).name(),
+        }
+
         layout = QVBoxLayout()
+        layout.setContentsMargins(24, 14, 24, 16)
+        layout.setSpacing(12)
         central = QWidget()
         central.setLayout(layout)
         self.setCentralWidget(central)
 
-        layout.addWidget(QLabel("Device (manufacturer / model)"))
-        self.handset_combo = QComboBox()
-        self.refresh_images_button = QPushButton("Refresh release list")
-        img_row = QHBoxLayout()
-        img_row.addWidget(self.handset_combo)
-        img_row.addWidget(self.refresh_images_button)
-        layout.addLayout(img_row)
+        layout.addWidget(self._header(logo))
 
-        layout.addWidget(QLabel("KNULLI version"))
+        # ── Board & image: one header, board + release + Refresh on one row ──
+        layout.addWidget(self._section_label("Board & image"))
+        self.handset_combo = QComboBox()
+        self.handset_combo.setFixedWidth(BOARD_COMBO_WIDTH)
+        self.handset_combo.setStyleSheet(self._field_style())
         self.version_combo = QComboBox()
-        layout.addWidget(self.version_combo)
+        self.version_combo.setFixedWidth(IMAGE_COMBO_WIDTH)
+        self.version_combo.setStyleSheet(self._field_style())
+        self.refresh_images_button = self._ghost_button("Refresh", GHOST_BUTTON_WIDTH)
+        img_row = QHBoxLayout()
+        img_row.setSpacing(ROW_SPACING)
+        img_row.addWidget(self.handset_combo)
+        img_row.addWidget(self.version_combo)
+        img_row.addWidget(self.refresh_images_button)
+        img_row.addStretch(1)
+        layout.addLayout(img_row)
 
         # Summary of the selection: SoC, the exact file that will be written and
         # the release it came from — three short lines, never one long one.
@@ -491,45 +529,85 @@ class MainWindow(QMainWindow):
         # that model is the device chosen above — a second picker here would only
         # duplicate it and could disagree with the image being flashed.
 
-        layout.addWidget(QLabel("Target card"))
+        # ── Target card: combo long enough that Rescan/Unmount end under Refresh ──
+        layout.addWidget(self._section_label("Target card"))
         self.device_combo = QComboBox()
-        self.refresh_devices_button = QPushButton("Rescan devices")
+        self.device_combo.setFixedWidth(TARGET_COMBO_WIDTH)
+        self.device_combo.setStyleSheet(self._field_style())
+        self.refresh_devices_button = self._ghost_button("Rescan", GHOST_BUTTON_WIDTH)
+        self.unmount_button = self._ghost_button("Unmount", UNMOUNT_BUTTON_WIDTH)
+        self.unmount_button.setEnabled(False)
         dev_row = QHBoxLayout()
+        dev_row.setSpacing(ROW_SPACING)
         dev_row.addWidget(self.device_combo)
         dev_row.addWidget(self.refresh_devices_button)
-        dev_row.addWidget(self.show_all_check)
+        dev_row.addWidget(self.unmount_button)
+        dev_row.addStretch(1)
         layout.addLayout(dev_row)
         self.device_info = QLabel("no target selected")
+        self.device_info.setStyleSheet(f"font-size: 10px; color: {self._ui['muted']};")
         layout.addWidget(self.device_info)
-        self.unmount_button = QPushButton("Unmount target partitions")
-        self.unmount_button.setEnabled(False)
-        layout.addWidget(self.unmount_button)
 
-        self.verify_box = QCheckBox("Verify written data after flashing")
+        # ── Options: "All drives" and "Verify written data" share one line ──
+        self.show_all_check.setToolTip("Show external drives larger than 256 GB")
+        self.show_all_check.setStyleSheet(self._checkbox_style(self._ui["muted"]))
+        self.verify_box = QCheckBox("Verify written data")
         self.verify_box.setChecked(True)
-        layout.addWidget(self.verify_box)
+        self.verify_box.setStyleSheet(
+            self._checkbox_style(pal.color(QPalette.WindowText).name()))
+        opts_row = QHBoxLayout()
+        opts_row.setSpacing(16)
+        opts_row.addWidget(self.show_all_check)
+        opts_row.addWidget(self.verify_box)
+        opts_row.addStretch(1)
+        layout.addLayout(opts_row)
 
+        # ── Actions: Flash then Cancel, left aligned. No inline safety line: the
+        # confirmation popup that Flash opens already states what will happen. ──
+        accent = pal.color(QPalette.Highlight)
+        flash_fg = "#171A0F" if accent.lightness() > 50 else "#FFFFFF"
         self.flash_button = QPushButton("Flash")
-        self.cancel_button = QPushButton("Cancel")
+        self.flash_button.setFixedSize(150, 40)
+        self.flash_button.setStyleSheet(f"""QPushButton {{
+            background: {accent.name()}; color: {flash_fg}; border: none;
+            border-radius: 10px; font-size: 13.5px; font-weight: 700;
+        }}
+        QPushButton:disabled {{ background: {self._ui['track']}; color: {self._ui['muted']}; }}""")
+        # No fixed width: the label changes to "Abort flash" / "Skip
+        # verification" mid-operation and must never clip.
+        self.cancel_button = self._ghost_button("Cancel")
         self.cancel_button.setEnabled(False)
         action_row = QHBoxLayout()
+        action_row.setSpacing(12)
         action_row.addWidget(self.flash_button)
         action_row.addWidget(self.cancel_button)
+        action_row.addStretch(1)
         layout.addLayout(action_row)
 
-        # Stage banner + explicit percentage: macOS Qt styles render thin
-        # progress bars with no text, so the stage and % live in labels.
+        # Stage label left, percentage right, thin accent bar below: macOS Qt
+        # styles render progress bars thin and textless, so the numbers live in
+        # labels.
         self.status_label = QLabel("Ready")
-        self.status_label.setStyleSheet("font-size: 14px; font-weight: bold;")
-        layout.addWidget(self.status_label)
-        self.progress = QProgressBar()
-        self.progress.setValue(0)
-        layout.addWidget(self.progress)
+        self.status_label.setStyleSheet("font-size: 12.5px; font-weight: bold;")
         self.progress_label = QLabel("")
+        self.progress_label.setStyleSheet(f"font-size: 11px; color: {self._ui['muted']};")
         # Only occupies a row when there is something to say; an empty label here
         # is what made the gap above the Details row look oversized.
         self.progress_label.setVisible(False)
-        layout.addWidget(self.progress_label)
+        status_row = QHBoxLayout()
+        status_row.addWidget(self.status_label)
+        status_row.addStretch(1)
+        status_row.addWidget(self.progress_label)
+        layout.addLayout(status_row)
+        self.progress = QProgressBar()
+        self.progress.setValue(0)
+        self.progress.setFixedHeight(6)
+        self.progress.setTextVisible(False)
+        self.progress.setStyleSheet(f"""QProgressBar {{
+            background: {self._ui['track']}; border: none; border-radius: 3px;
+        }}
+        QProgressBar::chunk {{ background: {self._ui['accent']}; border-radius: 3px; }}""")
+        layout.addWidget(self.progress)
         # The log is detail, not headline: closed by default so the window stays
         # compact, with the newest line echoed in the toggle row so nothing is
         # lost while it is shut.
@@ -548,20 +626,6 @@ class MainWindow(QMainWindow):
         self._details_open = False
         self._last_log_line = ""
         self.details_toggle.clicked.connect(self._toggle_details)
-
-        # Brand banner across the top: scaled to the width the controls already
-        # need, so it never clips or forces the window wider. Missing file ->
-        # no banner, no error.
-        self._banner_source = None
-        self.banner = None
-        banner_path = resource_path(BANNER_FILE) if banner is None else banner
-        if banner_path:
-            pix = QPixmap(banner_path)
-            if not pix.isNull():
-                self._banner_source = pix
-                self.banner = QLabel()
-                self.banner.setPixmap(self._scaled_banner(layout.sizeHint().width()))
-                layout.insertWidget(0, self.banner)
 
         self.refresh_images()
         self.refresh_devices()
@@ -585,9 +649,98 @@ class MainWindow(QMainWindow):
             self.poll_timer.start()
 
     # ------------------------------------------------------ display helpers
+    def _header(self, logo):
+        """54 px title bar: the bug mark on its own dark circular badge (always
+        dark, in both themes), the wordmark, and the version chip."""
+        pal = self.palette()
+        bar = QFrame()
+        bar.setFixedHeight(HEADER_HEIGHT)
+        bar.setStyleSheet(
+            f"background: {pal.color(QPalette.Window).name()}; "
+            f"border-bottom: 1px solid {self._ui['border']};")
+        h = QHBoxLayout(bar)
+        h.setContentsMargins(18, 9, 18, 9)
+        h.setSpacing(11)
+
+        # Missing/typo'd logo file -> no badge, no error. logo=False disables it.
+        self.logo = None
+        logo_path = logo if isinstance(logo, str) else resource_path(LOGO_FILE)
+        if logo is not False and logo_path:
+            pix = QPixmap(logo_path)
+            if not pix.isNull():
+                badge = QLabel()
+                badge.setFixedSize(BADGE_SIZE, BADGE_SIZE)
+                badge.setStyleSheet(
+                    f"background: {BADGE_BG}; border: 1px solid {BADGE_BORDER}; "
+                    f"border-radius: {BADGE_SIZE // 2}px;")
+                # Fit inside the circle rather than clip: the bug mark is wide,
+                # scaling by height alone would cut off the wings.
+                badge.setPixmap(pix.scaled(
+                    BADGE_LOGO, BADGE_LOGO,
+                    Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation))
+                self.logo = badge
+                h.addWidget(badge, alignment=Qt.AlignVCenter)
+
+        title = QLabel("KNULLI IMAGE BURNER")
+        title.setStyleSheet(
+            f"color: {pal.color(QPalette.WindowText).name()}; font-size: 17px; "
+            f"font-weight: 700; letter-spacing: 0.05em; background: transparent; border: none;")
+        h.addWidget(title, alignment=Qt.AlignVCenter)
+        h.addStretch(1)
+        chip = QLabel(f"v{__version__}")
+        chip.setStyleSheet(
+            f"color: {self._ui['muted']}; font-size: 10.5px; padding: 2px 9px; "
+            f"border: 1px solid {self._ui['border']}; border-radius: 10px; background: transparent;")
+        h.addWidget(chip, alignment=Qt.AlignVCenter)
+        return bar
+
+    def _section_label(self, text):
+        """One small all-caps header per section; the fields below it need no
+        sub-labels of their own."""
+        label = QLabel(text.upper())
+        label.setStyleSheet(
+            f"font-size: 10px; font-weight: 600; letter-spacing: 0.12em; "
+            f"color: {self._ui['muted']}; background: transparent; border: none;")
+        return label
+
+    def _field_style(self):
+        """Flat combo boxes: panel background, thin border, rounded corners."""
+        pal = self.palette()
+        return f"""QComboBox {{
+            background: {pal.color(QPalette.Base).name()}; color: {pal.color(QPalette.WindowText).name()};
+            border: 1px solid {self._ui['border']}; border-radius: 8px;
+            padding: 5px 12px; font-size: 13px;
+        }}
+        QComboBox:hover {{ border-color: {self._ui['muted']}; }}
+        QComboBox::drop-down {{ border: none; width: 26px; }}"""
+
+    def _ghost_button(self, text, width=None):
+        """Secondary buttons (Refresh, Rescan, Unmount, Cancel): outlined, not filled."""
+        button = QPushButton(text)
+        button.setFixedHeight(38)
+        if width:
+            button.setFixedWidth(width)
+        button.setStyleSheet(f"""QPushButton {{
+            background: transparent; color: {self.palette().color(QPalette.WindowText).name()};
+            border: 1px solid {self._ui['border']}; border-radius: 8px;
+            padding: 5px 14px; font-size: 12.5px;
+        }}
+        QPushButton:hover:!disabled {{ border-color: {self._ui['muted']}; }}
+        QPushButton:disabled {{ color: {self._ui['muted']}; opacity: 0.45; }}""")
+        return button
+
+    def _checkbox_style(self, text_colour):
+        """Small toggles with an explicit indicator: without it an unchecked
+        QCheckBox draws no box at all under a stylesheet."""
+        return f"""QCheckBox {{ font-size: 10px; color: {text_colour}; background: transparent; }}
+QCheckBox::indicator {{ width: 13px; height: 13px; border: 1.5px solid {self._ui['border']};
+    border-radius: 3px; background: {self.palette().color(QPalette.Base).name()}; }}
+QCheckBox::indicator:checked {{ background: {self._ui['accent']}; border-color: {self._ui['accent']}; }}"""
+
     def _summary_style(self):
         """Theme-aware styling for the three-line image summary."""
-        return f"font-size: 13px; color: {adaptive_gray(self.palette()).name()};"
+        return f"font-size: 11px; color: {adaptive_gray(self.palette()).name()};"
 
     def _tip_style(self):
         pal = self.palette()
@@ -644,24 +797,6 @@ class MainWindow(QMainWindow):
         # After the first show every widget has its real geometry, so this is
         # the most accurate reading of "the size the controls actually need".
         self._apply_minimum_size()
-
-    def _content_width(self):
-        layout = self.centralWidget().layout()
-        margins = layout.contentsMargins()
-        return max(1, self.centralWidget().width() - margins.left() - margins.right())
-
-    def _scaled_banner(self, width):
-        pix = self._banner_source
-        width = max(1, int(width))
-        height = int(width * pix.height() / pix.width())
-        height = max(1, min(height, BANNER_MAX_HEIGHT))
-        return pix.scaled(width, height, Qt.AspectRatioMode.KeepAspectRatio,
-                         Qt.TransformationMode.SmoothTransformation)
-
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        if self.banner is not None and self._banner_source is not None:
-            self.banner.setPixmap(self._scaled_banner(self._content_width()))
 
     def _apply_minimum_size(self):
         """Qt will shrink a window until widgets start clipping; the control
@@ -899,12 +1034,14 @@ class MainWindow(QMainWindow):
             f"{d['path']}  {device_label(d)}  {human(d['size'])}  {kind}{extra}"
         )
         self._apply_minimum_size()
-        # Only offer unmounting for the selected device — never others.
+        # Only offer unmounting for the selected device — never others. The
+        # label stays short so it fits the fixed grid width; the tooltip carries
+        # the detail.
         mounts = mounted_devices_for(d["path"])
         self.unmount_button.setEnabled(bool(mounts))
-        self.unmount_button.setText(
-            "Unmount target partitions" if mounts else "Target not mounted"
-        )
+        self.unmount_button.setToolTip(
+            "Unmount the mounted partitions of this card only" if mounts
+            else "No partitions are mounted on this card")
 
     def on_unmount(self):
         target = self.device_combo.currentData()
@@ -1128,8 +1265,8 @@ def main(argv=None):
 
     parser = argparse.ArgumentParser(prog="knulli-burner gui")
     parser.add_argument("--local-dir", action="append", default=[])
-    parser.add_argument("--no-banner", action="store_true",
-                        help="start the window without the knulli banner image")
+    parser.add_argument("--no-logo", action="store_true",
+                        help="start the window without the knulli logo badge")
     parser.add_argument("--theme", choices=("dark", "light", "system"),
                         help="widget palette (default: dark on Linux, system "
                              "elsewhere; overrides KNULLI_BURNER_THEME)")
@@ -1144,13 +1281,13 @@ def main(argv=None):
     app = QApplication(["knulli-burner"])
     theme = apply_theme(app, args.theme)
     window = MainWindow(local_dirs=args.local_dir,
-                        banner=False if args.no_banner else None)
+                        logo=False if args.no_logo else None)
     if args.selftest:
         print(f"GUI selftest OK ({window.handset_combo.count()} devices, "
               f"{window.version_combo.count()} versions, "
               f"{window.device_combo.count()} target cards, "
               f"{len(window._assets)} image assets, "
-              f"banner={'yes' if window.banner else 'no'}, "
+              f"logo={'yes' if window.logo else 'no'}, "
               f"theme={theme})")
         return 0
     if args.selftest_flash:

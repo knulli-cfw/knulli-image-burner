@@ -5,7 +5,7 @@ a = Analysis(
     ['entry.py'],
     pathex=['src'],
     binaries=[],
-    datas=[('knulli-banner.png', '.')],
+    datas=[('knulli-logo.png', '.')],
     hiddenimports=['burner.gui'],
     hookspath=[],
     hooksconfig={},

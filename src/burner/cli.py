@@ -96,8 +96,8 @@ def cmd_gui(args):
         argv.append("--selftest")
     if args.selftest_flash:
         argv += ["--selftest-flash", args.selftest_flash]
-    if args.no_banner:
-        argv.append("--no-banner")
+    if args.no_logo:
+        argv.append("--no-logo")
     if args.theme:
         argv += ["--theme", args.theme]
     from .gui import main as gui_main
@@ -893,8 +893,8 @@ def main(argv=None):
                    help="build the GUI and exit without opening a window")
     p.add_argument("--selftest-flash", metavar="WORKDIR",
                    help="run a small end-to-end flash+verify in WORKDIR")
-    p.add_argument("--no-banner", action="store_true",
-                   help="start the window without the knulli banner image")
+    p.add_argument("--no-logo", action="store_true",
+                   help="start the window without the knulli logo badge")
     p.add_argument("--theme", choices=("dark", "light", "system"),
                    help="widget palette: dark (Linux default), light, or system")
     p.set_defaults(func=cmd_gui)
