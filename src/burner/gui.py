@@ -16,7 +16,7 @@ import tempfile
 import time
 
 from PySide6.QtCore import QEvent, QPoint, QThread, Signal, QTimer, Qt
-from PySide6.QtGui import QColor, QImage, QPainter, QPalette, QPen, QPixmap
+from PySide6.QtGui import QColor, QIcon, QImage, QPainter, QPalette, QPen, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -105,6 +105,7 @@ MIN_WINDOW_HEIGHT = 380
 # and dark themes. The logo is scaled to *fit* the circle (KeepAspectRatio), so
 # the wings are never clipped.
 LOGO_FILE = "knulli-logo.png"
+APP_ICON_FILE = "knulli-icon.png"
 BADGE_BG = "#14161A"
 BADGE_BORDER = "#2E333A"
 BADGE_SIZE = 34          # px diameter of the dark circle
@@ -486,6 +487,9 @@ class MainWindow(QMainWindow):
                  auto_poll=True, device_scanner=None, logo=None):
         super().__init__()
         self.setWindowTitle("knulli image burner")
+        icon_path = resource_path(APP_ICON_FILE)
+        if os.path.exists(icon_path):
+            self.setWindowIcon(QIcon(icon_path))   # taskbar/Dock/window icon
         self.cache_dir = cache_dir
         self.local_dirs = list(local_dirs)
         self._scanner = device_scanner or list_devices

@@ -44,7 +44,7 @@ jobs:
           python-version: "3.12"
       - run: pip install -e ".[gui]" pyinstaller
       - name: Build binary
-        run: pyinstaller -y knulli-burner.spec   # bundles knulli-banner.png
+        run: pyinstaller -y knulli-burner.spec   # bundles knulli-logo.png + icon
       - name: Smoke test binary (Unix)
         if: matrix.os != 'windows-latest'
         run: |

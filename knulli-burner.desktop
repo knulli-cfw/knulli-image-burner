@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=knulli image burner
+Comment=Flash and pin knulli H700 images to an SD card
+Exec=knulli-burner gui
+Icon=knulli-icon.png
+Terminal=false
+Categories=Utility;

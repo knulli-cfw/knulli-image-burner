@@ -1,0 +1,92 @@
+name: release build
+
+on:
+  push:
+    tags: ["v*"]
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e ".[gui]" pyinstaller
+      - run: pyinstaller -y knulli-burner.spec
+      - name: Smoke test (Unix)
+        if: matrix.os != 'windows-latest'
+        shell: bash
+        run: |
+          ./dist/knulli-burner models
+          QT_QPA_PLATFORM=offscreen ./dist/knulli-burner gui --selftest
+      - name: Smoke test (Windows)
+        if: matrix.os == 'windows-latest'
+        run: |
+          $env:QT_QPA_PLATFORM="offscreen"
+          dist\knulli-burner.exe models
+          dist\knulli-burner.exe gui --selftest
+      - name: Package Linux (tar.gz)
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: |
+          VERSION="${GITHUB_REF#refs/tags/}"
+          mkdir package
+          cp dist/knulli-burner knulli-icon.png knulli-burner.desktop package/
+          [ -f LICENSE ] && cp LICENSE package/
+          cp README.md package/ 2>/dev/null || true
+          tar -czf "knulli-burner-${VERSION}-linux.tar.gz" -C package .
+          sha256sum "knulli-burner-${VERSION}-linux.tar.gz" > linux-sha256.txt
+      - name: Package macOS (zip)
+        if: matrix.os == 'macos-latest'
+        shell: bash
+        run: |
+          VERSION="${GITHUB_REF#refs/tags/}"
+          # Ad-hoc sign so Gatekeeper at least does not kill the process
+          # outright; real distribution wants Apple notarisation.
+          codesign -s - dist/knulli-burner || true
+          mkdir package
+          cp dist/knulli-burner knulli-icon.png package/
+          [ -f LICENSE ] && cp LICENSE package/
+          cp README.md package/ 2>/dev/null || true
+          zip -r "knulli-burner-${VERSION}-macos.zip" package
+          shasum -a 256 "knulli-burner-${VERSION}-macos.zip" > macos-sha256.txt
+      - name: Package Windows (zip)
+        if: matrix.os == 'windows-latest'
+        run: |
+          $VERSION = $env:GITHUB_REF.Replace("refs/tags/", "")
+          mkdir package
+          Copy-Item dist/knulli-burner.exe, knulli-icon.ico package/
+          if (Test-Path LICENSE) { Copy-Item LICENSE package/ }
+          if (Test-Path README.md) { Copy-Item README.md package/ }
+          Compress-Archive -Path package/* -DestinationPath "knulli-burner-$VERSION-windows.zip"
+          certutil -hashfile "knulli-burner-$VERSION-windows.zip" SHA256 | Select-Object -Index 1 | Out-File -Encoding ascii windows-sha256.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.os }}
+          path: |
+            knulli-burner-*-linux.tar.gz
+            knulli-burner-*-macos.zip
+            knulli-burner-*-windows.zip
+            *-sha256.txt
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Collect release files
+        shell: bash
+        run: |
+          mkdir release
+          find artifacts -type f \( -name "*.tar.gz" -o -name "*.zip" -o -name "*sha256.txt" \) \
+            -exec cp {} release/ \;
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: release/*
+          generate_release_notes: true

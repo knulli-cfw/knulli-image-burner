@@ -685,6 +685,9 @@ def test_logo_badge_is_shown_and_can_be_disabled():
     # centred inside it.
     assert pm.size() == QSize(BADGE_SIZE, BADGE_SIZE)
 
+    # The same logo doubles as the window/taskbar icon.
+    assert not win.windowIcon().isNull(), "knulli-icon.png should be set as the window icon"
+
     plain = MainWindow(cache_dir="/nonexistent-cache", local_dirs=(), devices=[],
                        auto_poll=False, logo=False)
     assert plain.logo is None
