@@ -94,9 +94,11 @@ PHASE_LABELS = {
 HOVER_DELAY_MS = 1500
 
 # Smallest the window can be dragged to: the controls need this much room.
-# 624 px is exactly the fixed grid (210+260+86 + spacing) plus margins.
+# 624 px is exactly the fixed grid (210+260+86 + spacing) plus margins. The
+# height floor is computed from the layout itself (see _apply_minimum_size);
+# this is only the absolute safety minimum.
 MIN_WINDOW_WIDTH = 624
-MIN_WINDOW_HEIGHT = 420
+MIN_WINDOW_HEIGHT = 380
 
 # The bug mark in the header sits on its own dark circular badge. The badge is
 # always dark — it is the logo's own background — so it reads the same in light
@@ -457,10 +459,14 @@ def _badge_pixmap(logo_pix):
     ourselves guarantees the mark is dead-center — a QLabel's stylesheet border
     does not reliably centre its pixmap."""
     canvas = QImage(BADGE_SIZE, BADGE_SIZE, QImage.Format_ARGB32)
-    canvas.fill(QColor(BADGE_BG))
+    canvas = QImage(BADGE_SIZE, BADGE_SIZE, QImage.Format_ARGB32)
+    canvas.fill(Qt.transparent)
     painter = QPainter(canvas)
+    painter.setRenderHint(QPainter.RenderHints.Antialiasing)
+    # The circle itself is the badge: fill it dark, stroke its rim, and keep
+    # the corners transparent so the badge reads as a disc, not a square.
     painter.setPen(QPen(QColor(BADGE_BORDER), 1))
-    painter.setBrush(Qt.BrushStyle.NoBrush)
+    painter.setBrush(QColor(BADGE_BG))
     painter.drawEllipse(0, 0, BADGE_SIZE - 1, BADGE_SIZE - 1)
     mark = logo_pix.scaled(BADGE_LOGO, BADGE_LOGO,
                            Qt.AspectRatioMode.KeepAspectRatio,
@@ -502,7 +508,7 @@ class MainWindow(QMainWindow):
         }
 
         layout = QVBoxLayout()
-        layout.setContentsMargins(24, 14, 24, 16)
+        layout.setContentsMargins(24, 14, 24, 8)
         layout.setSpacing(12)
         central = QWidget()
         central.setLayout(layout)
@@ -512,16 +518,20 @@ class MainWindow(QMainWindow):
 
         # ── Board & image: one header, board + release + Refresh on one row ──
         # Each section keeps its label tight against its controls (5 px), while
-        # the top-level layout spaces whole sections apart.
+        # the top-level layout spaces whole sections apart. Combos expand and
+        # the buttons stay fixed, so every row ends flush with the window's
+        # right margin: Refresh, Rescan, Unmount and Cancel share one edge.
         board_sec = QVBoxLayout()
         board_sec.setContentsMargins(0, 0, 0, 0)
         board_sec.setSpacing(5)
         board_sec.addWidget(self._section_label("Board & image"))
         self.handset_combo = QComboBox()
-        self.handset_combo.setFixedSize(BOARD_COMBO_WIDTH, FIELD_HEIGHT)
+        self.handset_combo.setMinimumWidth(BOARD_COMBO_WIDTH)
+        self.handset_combo.setFixedHeight(FIELD_HEIGHT)
         self.handset_combo.setStyleSheet(self._field_style())
         self.version_combo = QComboBox()
-        self.version_combo.setFixedSize(IMAGE_COMBO_WIDTH, FIELD_HEIGHT)
+        self.version_combo.setMinimumWidth(IMAGE_COMBO_WIDTH)
+        self.version_combo.setFixedHeight(FIELD_HEIGHT)
         self.version_combo.setStyleSheet(self._field_style())
         self.refresh_images_button = self._ghost_button("Refresh", GHOST_BUTTON_WIDTH)
         img_row = QHBoxLayout()
@@ -529,7 +539,6 @@ class MainWindow(QMainWindow):
         img_row.addWidget(self.handset_combo)
         img_row.addWidget(self.version_combo)
         img_row.addWidget(self.refresh_images_button)
-        img_row.addStretch(1)
         board_sec.addLayout(img_row)
 
         # Summary of the selection: SoC, the exact file that will be written and
@@ -566,7 +575,10 @@ class MainWindow(QMainWindow):
         target_sec.setSpacing(5)
         target_sec.addWidget(self._section_label("Target card"))
         self.device_combo = QComboBox()
-        self.device_combo.setFixedSize(TARGET_COMBO_WIDTH, FIELD_HEIGHT)
+        # The minimum keeps Rescan/Unmount lined up with Refresh even at the
+        # smallest window; when the window is wider the combo absorbs the slack.
+        self.device_combo.setMinimumWidth(TARGET_COMBO_WIDTH)
+        self.device_combo.setFixedHeight(FIELD_HEIGHT)
         self.device_combo.setStyleSheet(self._field_style())
         self.refresh_devices_button = self._ghost_button("Rescan", GHOST_BUTTON_WIDTH)
         self.unmount_button = self._ghost_button("Unmount", UNMOUNT_BUTTON_WIDTH)
@@ -576,7 +588,6 @@ class MainWindow(QMainWindow):
         dev_row.addWidget(self.device_combo)
         dev_row.addWidget(self.refresh_devices_button)
         dev_row.addWidget(self.unmount_button)
-        dev_row.addStretch(1)
         target_sec.addLayout(dev_row)
         self.device_info = QLabel("no target selected")
         self.device_info.setStyleSheet(f"font-size: 10px; color: {self._ui['muted']};")
@@ -652,14 +663,22 @@ class MainWindow(QMainWindow):
         details_row.setSpacing(8)
         details_row.addWidget(self.details_toggle)
         details_row.addWidget(self.details_hint, 1)
-        layout.addLayout(details_row)
+        # Toggle and log live in one tight sub-layout: the collapsed log is
+        # zero height, and its spacing is 6 px, so nothing dangles below the
+        # Details line when the panel is shut.
+        details_sec = QVBoxLayout()
+        details_sec.setContentsMargins(0, 0, 0, 0)
+        details_sec.setSpacing(6)
+        details_sec.addLayout(details_row)
         self.log = QPlainTextEdit()
         self.log.setReadOnly(True)
-        # Collapsed the panel contributes no height at all; opening it grows
-        # the window floor (see _toggle_details).
+        # Collapsed the panel contributes no height at all, and the spacing
+        # below the Details line closes too, so the window ends right there.
         self.log.setFixedHeight(0)
         self.log.setVisible(False)
-        layout.addWidget(self.log)
+        details_sec.addWidget(self.log)
+        layout.addLayout(details_sec)
+        self._details_sec = details_sec
         # The stretch keeps sections tight at the top instead of the layout
         # spreading every row apart when the window is taller than needed.
         layout.addStretch(1)
@@ -833,14 +852,24 @@ QCheckBox::indicator:checked {{ background: {self._ui['accent']}; border-color: 
         # After the first show every widget has its real geometry, so this is
         # the most accurate reading of "the size the controls actually need".
         self._apply_minimum_size()
+        # Start exactly at that floor. Qt would otherwise open the window at
+        # the layout's *preferred* size, and the trailing stretch would eat
+        # the difference as dead space under the Details row.
+        floor = self.minimumSize()
+        self.resize(min(self.width(), floor.width()),
+                    min(self.height(), floor.height()))
 
     def _apply_minimum_size(self):
         """Qt will shrink a window until widgets start clipping; the control
         stack's own height is the floor. Heights are exact because every field
-        has a fixed size (FIELD_HEIGHT), so the hint is the real minimum."""
-        hint = self.centralWidget().layout().sizeHint()
-        self.setMinimumSize(max(MIN_WINDOW_WIDTH, hint.width() + 12),
-                            max(MIN_WINDOW_HEIGHT, hint.height() + 12))
+        has a fixed size (FIELD_HEIGHT), so the layout's minimum is the real
+        minimum — its sizeHint would add slack for the trailing stretch."""
+        layout = self.centralWidget().layout()
+        tight = layout.minimumSize()
+        # tight.width() is already the fixed grid (210+260+86 + spacing) plus
+        # the margins, so the window can never be narrower than the grid.
+        self.setMinimumSize(max(MIN_WINDOW_WIDTH, tight.width()),
+                            max(MIN_WINDOW_HEIGHT, tight.height() + 2))
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -858,6 +887,8 @@ QCheckBox::indicator:checked {{ background: {self._ui['accent']}; border-color: 
         self._details_open = not self._details_open
         self.log.setFixedHeight(LOG_PANEL_HEIGHT if self._details_open else 0)
         self.log.setVisible(self._details_open)
+        # When collapsed the gap under the Details line closes completely.
+        self._details_sec.setSpacing(6 if self._details_open else 0)
         self.details_toggle.setText("Details ▾" if self._details_open else "Details ▸")
         self.details_hint.setText("" if self._details_open else self._last_log_line)
         # The floor grows with the log so the window can never be squeezed below

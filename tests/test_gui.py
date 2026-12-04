@@ -628,6 +628,19 @@ def test_window_cannot_be_shrunk_below_its_controls():
     assert win.minimumSize().height() > floor.height()
 
 
+def test_window_bottom_hugs_the_details_row():
+    """With the log collapsed the window must end right below the Details
+    line — no dead stretch trailing the layout."""
+    app = get_app()
+    win = MainWindow(cache_dir="/nonexistent-cache", local_dirs=(), devices=[],
+                     auto_poll=False)
+    win.show()
+    app.processEvents()
+    bottom = win.details_toggle.geometry().bottom()
+    gap = win.height() - bottom - 1
+    assert gap <= 12, f"dead space below Details: {gap} px"
+
+
 def test_empty_progress_line_does_not_waste_a_row():
     app = get_app()
     win = MainWindow(cache_dir="/nonexistent-cache", local_dirs=(), devices=[],
@@ -679,6 +692,11 @@ def test_target_row_right_edge_lines_up_under_refresh():
     target_row = (TARGET_COMBO_WIDTH + ROW_SPACING + GHOST_BUTTON_WIDTH
                   + ROW_SPACING + UNMOUNT_BUTTON_WIDTH)
     assert board_row == target_row, (board_row, target_row)
+    # The combos only take their widths once the layout has actually run.
+    win.show()
+    app.processEvents()
+    win.resize(win.minimumSize())
+    app.processEvents()
     assert win.device_combo.width() == TARGET_COMBO_WIDTH
     assert win.refresh_devices_button.width() == GHOST_BUTTON_WIDTH
     assert win.unmount_button.width() == UNMOUNT_BUTTON_WIDTH
