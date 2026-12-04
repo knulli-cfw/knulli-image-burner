@@ -949,6 +949,55 @@ def test_hover_tip_appears_only_after_a_deliberate_hover():
         win.close()
 
 
+def test_folder_button_persists_local_dir_across_sessions(monkeypatch):
+    """The header folder picker writes settings.json; the next session starts
+    with the same folder and finds images nested in its subdirectories."""
+    import json as _json
+
+    from PySide6.QtWidgets import QFileDialog
+
+    app = get_app()
+    with tempfile.TemporaryDirectory() as tmp:
+        cache = os.path.join(tmp, "cache")
+        imgs = os.path.join(tmp, "images")
+        os.makedirs(os.path.join(imgs, "beta"))
+        nested = os.path.join(imgs, "beta", "knulli-h700-beta-20261201.img.gz")
+        with open(nested, "wb") as fh:
+            fh.write(b"x")
+
+        win = MainWindow(cache_dir=cache, local_dirs=(), devices=[], auto_poll=False)
+        assert win.folder_button is not None
+        monkeypatch.setattr(QFileDialog, "getExistingDirectory",
+                            lambda *a, **k: imgs)
+        win.folder_button.click()
+        app.processEvents()
+
+        with open(os.path.join(cache, "settings.json")) as fh:
+            assert _json.load(fh)["local_dirs"] == [imgs]
+        # the nested beta image is picked up by the recursive scan
+        assert any(a["path"] == nested for a in win._assets)
+
+        again = MainWindow(cache_dir=cache, local_dirs=(), devices=[], auto_poll=False)
+        assert again.local_dirs == [imgs]
+
+
+def test_website_button_opens_knulli_org(monkeypatch):
+    from PySide6.QtCore import QUrl
+
+    from burner.gui import WEB_SITE_URL, MainWindow
+
+    app = get_app()
+    win = MainWindow(cache_dir="/nonexistent-cache", local_dirs=(), devices=[],
+                     auto_poll=False)
+    assert win.website_button is not None
+    captured = []
+    monkeypatch.setattr("PySide6.QtGui.QDesktopServices.openUrl",
+                        staticmethod(lambda url: captured.append(url)))
+    win.website_button.click()
+    app.processEvents()
+    assert captured == [QUrl(WEB_SITE_URL)]
+
+
 def test_summary_color_does_not_drift_when_refreshed():
     """Applying a stylesheet rewrites the label's own palette, so the gray must
     be derived from the window palette and stay stable across refreshes."""

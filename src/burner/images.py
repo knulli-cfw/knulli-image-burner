@@ -178,29 +178,55 @@ def list_release_images(force=False, cache_path=None, max_age=RELEASE_CACHE_TTL)
     return assets
 
 
-def local_images(directory):
-    """Scan a directory for knulli images (with checksum sidecars if present)."""
+LOCAL_SCAN_MAX_DEPTH = 3
+
+
+def local_images(directory, recursive=True):
+    """Scan a directory for knulli images (with checksum sidecars if present).
+
+    Subdirectories are scanned too by default: beta and dev builds live in
+    their own folders under one root (e.g. knulli/images/{beta,dev}). The
+    depth is capped so a stray mount point cannot make the scan run away.
+    """
     out = []
-    if not os.path.isdir(directory):
-        return out
-    for entry in sorted(os.listdir(directory)):
-        if not (entry.endswith(".img") or entry.endswith(".img.gz")):
-            continue
-        if not entry.startswith("knulli"):
-            continue
-        path = os.path.abspath(os.path.join(directory, entry))
-        chip, device, universal, codename, date = classify_asset(entry)
-        out.append({
-            "name": entry,
-            "path": path,
-            "size": os.path.getsize(path),
-            "chip": chip,
-            "device": device,
-            "universal": universal,
-            "codename": codename,
-            "date": date,
-            "sidecar": sidecar_checksum(path),
-        })
+    seen = set()
+
+    def scan(base, depth):
+        try:
+            entries = sorted(os.listdir(base))
+        except OSError:
+            return
+        for entry in entries:
+            path = os.path.join(base, entry)
+            if os.path.isdir(path):
+                if recursive and depth < LOCAL_SCAN_MAX_DEPTH \
+                        and not entry.startswith("."):
+                    scan(path, depth + 1)
+                continue
+            if not (entry.endswith(".img") or entry.endswith(".img.gz")):
+                continue
+            if not entry.startswith("knulli"):
+                continue
+            real = os.path.realpath(path)
+            if real in seen:          # symlinked trees must not double-list
+                continue
+            seen.add(real)
+            chip, device, universal, codename, date = classify_asset(entry)
+            out.append({
+                "name": entry,
+                "path": os.path.abspath(path),
+                "size": os.path.getsize(path),
+                "chip": chip,
+                "device": device,
+                "universal": universal,
+                "codename": codename,
+                "date": date,
+                "sidecar": sidecar_checksum(path),
+            })
+
+    root = os.path.abspath(directory)
+    if os.path.isdir(root):
+        scan(root, 0)
     return out
 
 

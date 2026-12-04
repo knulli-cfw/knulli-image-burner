@@ -8,6 +8,7 @@ elevated child process; the GUI itself never needs root.
 
 from __future__ import annotations
 
+import json
 import os
 import signal
 import subprocess
@@ -15,8 +16,9 @@ import sys
 import tempfile
 import time
 
-from PySide6.QtCore import QEvent, QPoint, QThread, Signal, QTimer, Qt
-from PySide6.QtGui import QColor, QIcon, QImage, QPainter, QPalette, QPen, QPixmap
+from PySide6.QtCore import QRectF, QSize, QEvent, QPoint, QThread, Signal, QTimer, Qt
+from PySide6.QtGui import (QColor, QIcon, QImage, QPainter, QPainterPath, QPalette,
+                           QPen, QPixmap)
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -96,9 +98,10 @@ HOVER_DELAY_MS = 1500
 # Smallest the window can be dragged to: the controls need this much room.
 # 624 px is exactly the fixed grid (210+260+86 + spacing) plus margins. The
 # height floor is computed from the layout itself (see _apply_minimum_size);
-# this is only the absolute safety minimum.
+# this constant is only an absolute safety net and must stay *below* any real
+# content height, or its slack would reappear as dead space under Details.
 MIN_WINDOW_WIDTH = 624
-MIN_WINDOW_HEIGHT = 380
+MIN_WINDOW_HEIGHT = 320
 
 # The bug mark in the header sits on its own dark circular badge. The badge is
 # always dark — it is the logo's own background — so it reads the same in light
@@ -200,6 +203,28 @@ def resource_path(name):
         return path
     # also try the current directory (running from elsewhere)
     return os.path.join(os.getcwd(), name)
+
+
+SETTINGS_FILE = "settings.json"
+
+
+def _read_settings(cache_dir):
+    """GUI settings that survive restarts (currently: local image folders)."""
+    try:
+        with open(os.path.join(cache_dir, SETTINGS_FILE)) as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _write_settings(cache_dir, data):
+    os.makedirs(cache_dir, exist_ok=True)
+    path = os.path.join(cache_dir, SETTINGS_FILE)
+    tmp = f"{path}.tmp"
+    with open(tmp, "w") as fh:
+        json.dump(data, fh)
+    os.replace(tmp, path)   # atomic: a crash mid-write keeps the old settings
 
 
 def adaptive_gray(palette, weight=0.55):
@@ -482,6 +507,50 @@ def _badge_pixmap(logo_pix):
     return QPixmap.fromImage(canvas)
 
 
+WEB_SITE_URL = "https://knulli.org"
+
+
+def _globe_icon(color):
+    """Globe silhouette (outline + meridian + equator) in the theme's text
+    colour, for the header's website button."""
+    pm = QPixmap(32, 32)
+    pm.fill(Qt.transparent)
+    painter = QPainter(pm)
+    painter.setRenderHint(QPainter.RenderHints.Antialiasing)
+    pen = QPen(QColor(color))
+    pen.setWidthF(2.0)
+    painter.setPen(pen)
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    painter.drawEllipse(5, 5, 22, 22)     # outline
+    painter.drawEllipse(11, 5, 10, 22)    # meridian
+    painter.drawLine(5, 16, 27, 16)       # equator
+    painter.end()
+    return QIcon(pm)
+
+
+def _folder_icon(color):
+    """Solid folder silhouette in the theme's text colour, for the header
+    picker button. Drawn instead of using an emoji so it matches both themes."""
+    pm = QPixmap(32, 32)
+    pm.fill(Qt.transparent)
+    painter = QPainter(pm)
+    painter.setRenderHint(QPainter.RenderHints.Antialiasing)
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(QColor(color))
+    tab = QPainterPath()
+    tab.moveTo(4, 7)
+    tab.lineTo(13, 7)
+    tab.lineTo(16, 11)
+    tab.lineTo(4, 11)
+    tab.closeSubpath()
+    painter.drawPath(tab)
+    body = QPainterPath()
+    body.addRoundedRect(QRectF(4, 10, 24, 15), 2.5, 2.5)
+    painter.drawPath(body)
+    painter.end()
+    return QIcon(pm)
+
+
 class MainWindow(QMainWindow):
     def __init__(self, cache_dir=DEFAULT_CACHE_DIR, local_dirs=(), devices=None,
                  auto_poll=True, device_scanner=None, logo=None):
@@ -491,7 +560,13 @@ class MainWindow(QMainWindow):
         if os.path.exists(icon_path):
             self.setWindowIcon(QIcon(icon_path))   # taskbar/Dock/window icon
         self.cache_dir = cache_dir
-        self.local_dirs = list(local_dirs)
+        # Folders picked in an earlier session survive restarts; dirs passed on
+        # the command line are added for this run only.
+        saved = _read_settings(cache_dir).get("local_dirs", [])
+        if not isinstance(saved, list):
+            saved = []
+        self.local_dirs = [d for d in dict.fromkeys([*local_dirs, *saved])
+                           if isinstance(d, str)]
         self._scanner = device_scanner or list_devices
         self.show_all_check = QCheckBox("All drives")
         self.devices = devices if devices is not None else self._scan_devices()
@@ -754,6 +829,32 @@ class MainWindow(QMainWindow):
             f"font-weight: 700; letter-spacing: 0.05em; background: transparent; border: none;")
         h.addWidget(title, alignment=Qt.AlignVCenter)
         h.addStretch(1)
+        # Folder picker: chooses where local .img files live. The choice is
+        # persisted (see _pick_local_dir), so it survives restarts. Sits left
+        # of the version chip.
+        self.folder_button = QPushButton()
+        self.folder_button.setFixedSize(28, 28)
+        self.folder_button.setIcon(_folder_icon(pal.color(QPalette.WindowText).name()))
+        self.folder_button.setIconSize(QSize(16, 16))
+        self.folder_button.setToolTip("Choose the folder with local knulli images")
+        self.folder_button.setStyleSheet(
+            "QPushButton { border: none; background: transparent; }"
+            f"QPushButton:hover {{ background: {self._ui['track']}; border-radius: 6px; }}")
+        self.folder_button.clicked.connect(self._pick_local_dir)
+        h.addWidget(self.folder_button, alignment=Qt.AlignVCenter)
+
+        # Website shortcut: opens knulli.org in the default browser.
+        self.website_button = QPushButton()
+        self.website_button.setFixedSize(28, 28)
+        self.website_button.setIcon(_globe_icon(pal.color(QPalette.WindowText).name()))
+        self.website_button.setIconSize(QSize(16, 16))
+        self.website_button.setToolTip("Open knulli.org in your web browser")
+        self.website_button.setStyleSheet(
+            "QPushButton { border: none; background: transparent; }"
+            f"QPushButton:hover {{ background: {self._ui['track']}; border-radius: 6px; }}")
+        self.website_button.clicked.connect(self._open_website)
+        h.addWidget(self.website_button, alignment=Qt.AlignVCenter)
+
         chip = QLabel(f"v{__version__}")
         chip.setStyleSheet(
             f"color: {self._ui['muted']}; font-size: 10.5px; padding: 2px 9px; "
@@ -944,6 +1045,26 @@ QCheckBox::indicator:checked {{ background: {self._ui['accent']}; border-color: 
             if idx >= 0:
                 self.device_combo.setCurrentIndex(idx)
         self.update_device_info()
+
+    def _open_website(self):
+        """Hand knulli.org to the default browser (never an in-app view)."""
+        from PySide6.QtCore import QUrl
+        from PySide6.QtGui import QDesktopServices
+        QDesktopServices.openUrl(QUrl(WEB_SITE_URL))
+
+    def _pick_local_dir(self):
+        """Folder picker for local images; the choice is written to settings.json
+        so the next session starts with the same folder."""
+        from PySide6.QtWidgets import QFileDialog
+        start = self.local_dirs[0] if self.local_dirs else os.path.expanduser("~")
+        chosen = QFileDialog.getExistingDirectory(
+            self, "Choose the folder with knulli images", start)
+        if not chosen:
+            return
+        self.local_dirs = [chosen]
+        _write_settings(self.cache_dir, {"local_dirs": [chosen]})
+        self._log(f"local image folder: {chosen}")
+        self.refresh_images()
 
     def refresh_images(self, force=False):
         """Collect all known assets and populate the device/version selectors.

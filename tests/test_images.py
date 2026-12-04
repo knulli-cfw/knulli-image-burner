@@ -66,6 +66,30 @@ def test_local_images_paths_are_absolute():
             os.chdir(original)
 
 
+def test_local_images_recurses_subdirectories():
+    """Beta and dev builds live in their own folders under one root, so a scan
+    of the root must find images nested below it."""
+    with tempfile.TemporaryDirectory() as tmp:
+        os.makedirs(os.path.join(tmp, "beta"))
+        os.makedirs(os.path.join(tmp, "dev", "deep"))
+        for rel in ("knulli-h700-beta-20261201.img.gz",
+                    os.path.join("dev", "knulli-h700-devel-20261201.img"),
+                    os.path.join("dev", "deep", "knulli-h700-scarab-20260510.img")):
+            with open(os.path.join(tmp, rel), "wb") as fh:
+                fh.write(b"x")
+        # hidden directories stay out of the scan
+        os.makedirs(os.path.join(tmp, ".cache"))
+        with open(os.path.join(tmp, ".cache", "knulli-h700-hidden-20260101.img"), "wb") as fh:
+            fh.write(b"x")
+
+        imgs = local_images(tmp)
+        assert sorted(i["name"] for i in imgs) == [
+            "knulli-h700-beta-20261201.img.gz",
+            "knulli-h700-devel-20261201.img",
+            "knulli-h700-scarab-20260510.img"]
+        assert all(os.path.isabs(i["path"]) for i in imgs)
+
+
 def test_local_images_and_sidecar():
     with tempfile.TemporaryDirectory() as tmp:
         data = b"hello knulli\n"
