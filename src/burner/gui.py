@@ -16,7 +16,7 @@ import tempfile
 import time
 
 from PySide6.QtCore import QEvent, QPoint, QThread, Signal, QTimer, Qt
-from PySide6.QtGui import QColor, QPalette, QPixmap
+from PySide6.QtGui import QColor, QImage, QPainter, QPalette, QPen, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -108,6 +108,9 @@ BADGE_BORDER = "#2E333A"
 BADGE_SIZE = 34          # px diameter of the dark circle
 BADGE_LOGO = 26          # px the bug mark is scaled to inside it
 HEADER_HEIGHT = 54
+# Height the log panel takes when the Details section is open; collapsed it
+# contributes nothing to the layout, so the window hugs its content.
+LOG_PANEL_HEIGHT = 140
 
 # The board/image and target-card rows share a fixed grid so Rescan/Unmount end
 # exactly under Refresh's right edge:
@@ -449,6 +452,25 @@ class FlashWorker(QThread):
                 self.proc.terminate()
 
 
+def _badge_pixmap(logo_pix):
+    """Paint the circular badge and the bug mark onto one canvas. Drawing it
+    ourselves guarantees the mark is dead-center — a QLabel's stylesheet border
+    does not reliably centre its pixmap."""
+    canvas = QImage(BADGE_SIZE, BADGE_SIZE, QImage.Format_ARGB32)
+    canvas.fill(QColor(BADGE_BG))
+    painter = QPainter(canvas)
+    painter.setPen(QPen(QColor(BADGE_BORDER), 1))
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    painter.drawEllipse(0, 0, BADGE_SIZE - 1, BADGE_SIZE - 1)
+    mark = logo_pix.scaled(BADGE_LOGO, BADGE_LOGO,
+                           Qt.AspectRatioMode.KeepAspectRatio,
+                           Qt.TransformationMode.SmoothTransformation).toImage()
+    painter.drawImage((BADGE_SIZE - mark.width()) // 2,
+                      (BADGE_SIZE - mark.height()) // 2, mark)
+    painter.end()
+    return QPixmap.fromImage(canvas)
+
+
 class MainWindow(QMainWindow):
     def __init__(self, cache_dir=DEFAULT_CACHE_DIR, local_dirs=(), devices=None,
                  auto_poll=True, device_scanner=None, logo=None):
@@ -621,14 +643,21 @@ class MainWindow(QMainWindow):
         # lost while it is shut.
         self.details_toggle = QPushButton("Details ▸")
         self.details_toggle.setFlat(True)
+        self.details_toggle.setStyleSheet(
+            f"padding: 4px 0; border: none; background: transparent; font-size: 12px;")
         self.details_hint = QLabel("")
         self.details_hint.setStyleSheet(self._hint_style())
         details_row = QHBoxLayout()
+        details_row.setContentsMargins(0, 0, 0, 0)
+        details_row.setSpacing(8)
         details_row.addWidget(self.details_toggle)
         details_row.addWidget(self.details_hint, 1)
         layout.addLayout(details_row)
         self.log = QPlainTextEdit()
         self.log.setReadOnly(True)
+        # Collapsed the panel contributes no height at all; opening it grows
+        # the window floor (see _toggle_details).
+        self.log.setFixedHeight(0)
         self.log.setVisible(False)
         layout.addWidget(self.log)
         # The stretch keeps sections tight at the top instead of the layout
@@ -670,7 +699,10 @@ class MainWindow(QMainWindow):
             f"background: {pal.color(QPalette.Window).name()}; "
             f"border-bottom: 1px solid {self._ui['border']};")
         h = QHBoxLayout(bar)
-        h.setContentsMargins(18, 9, 18, 9)
+        # The bar already starts at the layout's 24 px margin; zeroing the
+        # internal side margins keeps the badge flush with the section headers
+        # and the version chip flush with the right edge.
+        h.setContentsMargins(0, 9, 0, 9)
         h.setSpacing(11)
 
         # Missing/typo'd logo file -> no badge, no error. logo=False disables it.
@@ -681,15 +713,8 @@ class MainWindow(QMainWindow):
             if not pix.isNull():
                 badge = QLabel()
                 badge.setFixedSize(BADGE_SIZE, BADGE_SIZE)
-                badge.setStyleSheet(
-                    f"background: {BADGE_BG}; border: 1px solid {BADGE_BORDER}; "
-                    f"border-radius: {BADGE_SIZE // 2}px;")
-                # Fit inside the circle rather than clip: the bug mark is wide,
-                # scaling by height alone would cut off the wings.
-                badge.setPixmap(pix.scaled(
-                    BADGE_LOGO, BADGE_LOGO,
-                    Qt.AspectRatioMode.KeepAspectRatio,
-                    Qt.TransformationMode.SmoothTransformation))
+                badge.setStyleSheet("background: transparent; border: none;")
+                badge.setPixmap(_badge_pixmap(pix))
                 self.logo = badge
                 h.addWidget(badge, alignment=Qt.AlignVCenter)
 
@@ -831,6 +856,7 @@ QCheckBox::indicator:checked {{ background: {self._ui['accent']}; border-color: 
 
     def _toggle_details(self):
         self._details_open = not self._details_open
+        self.log.setFixedHeight(LOG_PANEL_HEIGHT if self._details_open else 0)
         self.log.setVisible(self._details_open)
         self.details_toggle.setText("Details ▾" if self._details_open else "Details ▸")
         self.details_hint.setText("" if self._details_open else self._last_log_line)

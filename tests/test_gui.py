@@ -640,17 +640,19 @@ def test_empty_progress_line_does_not_waste_a_row():
 
 
 def test_logo_badge_is_shown_and_can_be_disabled():
-    from burner.gui import BADGE_LOGO
+    from PySide6.QtCore import QSize
+
+    from burner.gui import BADGE_SIZE
 
     app = get_app()
     win = MainWindow(cache_dir="/nonexistent-cache", local_dirs=(), devices=[],
                      auto_poll=False)
     assert win.logo is not None, "knulli-logo.png should be picked up"
-    assert not win.logo.pixmap().isNull()
-    # The bug mark is scaled to *fit* the circular badge: the wide logo must
-    # never be clipped by the 34 px circle.
-    assert win.logo.pixmap().width() <= BADGE_LOGO
-    assert win.logo.pixmap().height() <= BADGE_LOGO
+    pm = win.logo.pixmap()
+    assert not pm.isNull()
+    # The badge is a single painted canvas: the full circle with the mark
+    # centred inside it.
+    assert pm.size() == QSize(BADGE_SIZE, BADGE_SIZE)
 
     plain = MainWindow(cache_dir="/nonexistent-cache", local_dirs=(), devices=[],
                        auto_poll=False, logo=False)
