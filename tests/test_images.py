@@ -66,6 +66,21 @@ def test_local_images_paths_are_absolute():
             os.chdir(original)
 
 
+def test_release_type_uses_codename_then_folder_hints():
+    from burner.images import release_type
+
+    # codename in the file name wins
+    assert release_type("knulli-h700-beta-20260919.img.gz") == "beta"
+    assert release_type("knulli-h700-devel-608f2ee-20261201.img") == "development"
+    assert release_type("knulli-h700-universal-scarab-20260511.img.gz") == "stable"
+    # otherwise the folders it lives in decide: a release codename inside a
+    # beta_images/ directory is still a beta build
+    assert release_type("knulli-rk3128-powkiddy_a13-scarab-20260511.img.gz",
+                        "beta_images") == "beta"
+    assert release_type("knulli-a133-magicx-devel-608f2ee-20261202.img.gz",
+                        os.path.join("dev_images")) == "development"
+
+
 def test_local_images_recurses_subdirectories():
     """Beta and dev builds live in their own folders under one root, so a scan
     of the root must find images nested below it."""

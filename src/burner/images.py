@@ -97,6 +97,28 @@ INTERNAL_CHANNELS = {
 }
 
 
+def release_type(name, relpath=""):
+    """Classify an asset as a public stable release, a beta build or a dev preview.
+
+    The codename in the file name wins; otherwise the folders the file lives
+    in are consulted — a `beta_images/` directory marks everything inside it
+    as beta even when the file itself carries a release codename.
+    """
+    _, _, _, codename, _ = classify_asset(name)
+    code = (codename or "").lower()
+    if code == "beta":
+        return "beta"
+    if code in INTERNAL_CHANNELS:
+        return "development"
+    for part in relpath.replace("\\", "/").split("/"):
+        token = part.lower()
+        if "beta" in token:
+            return "beta"
+        if "dev" in token or "preview" in token:
+            return "development"
+    return "stable"
+
+
 def version_label(asset):
     """Human-friendly OS version label for an image asset."""
     code = (asset.get("codename") or "").lower()
@@ -214,6 +236,7 @@ def local_images(directory, recursive=True):
             chip, device, universal, codename, date = classify_asset(entry)
             out.append({
                 "name": entry,
+                "relpath": os.path.relpath(os.path.abspath(path), root),
                 "path": os.path.abspath(path),
                 "size": os.path.getsize(path),
                 "chip": chip,

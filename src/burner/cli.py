@@ -41,10 +41,12 @@ from .elevate import (
 )
 from .images import (
     DEFAULT_CACHE_DIR,
+    classify_asset,
     download_image,
     list_release_images,
     local_images,
     open_image,
+    release_type,
     sidecar_checksum,
     check_stream,
 )
@@ -203,10 +205,32 @@ def resolve_image(spec, progress=None):
 
 
 def cmd_images(args):
+    """List every known image (releases + local dirs), all boards by default.
+
+    --board and --release-type narrow the list; a bare invocation shows
+    everything, including non-H700 chips.
+    """
+    board = (getattr(args, "board", None) or "").strip().lower()
+    rtype = (getattr(args, "release_type", None) or "").strip().lower()
+    if rtype == "github":          # alias: public GitHub releases are stable
+        rtype = "stable"
+
     rows = []
+
+    def add(asset, source):
+        name = asset["name"]
+        chip = (asset.get("chip") or classify_asset(name)[0] or "").lower()
+        kind = release_type(name, asset.get("relpath", ""))
+        if board and chip != board:
+            return
+        if rtype and kind != rtype:
+            return
+        rows.append((name, chip, kind, asset.get("release") or "local",
+                     asset["size"], asset["universal"], source))
+
     if args.local_dir:
         for img in local_images(args.local_dir):
-            rows.append((img["name"], img.get("release", "local"), img["size"], img["universal"], "local"))
+            add(img, "local")
     try:
         releases = list_release_images()
     except OSError as exc:
@@ -216,15 +240,14 @@ def cmd_images(args):
     for a in releases:
         if args.local_dir and a["name"] in {r[0] for r in rows}:
             continue
-        rows.append((a["name"], a["release"], a["size"], a["universal"], "release"))
-    if not args.all:
-        rows = [r for r in rows if r[0].startswith("knulli-h700")]
+        add(a, "release")
+
     if not rows:
         print("No images found.")
         return
-    for name, release, size, universal, source in rows:
+    for name, chip, kind, release, size, universal, source in rows:
         tag = "universal" if universal else "device-specific"
-        print(f"{release:12} {name:52} {human(size):8} {tag:16} [{source}]")
+        print(f"{release:12} {name:52} {human(size):8} {tag:16} {kind:12} [{source}]")
 
 
 def cmd_download(args):
@@ -850,9 +873,14 @@ def main(argv=None):
     p = sub.add_parser("models", help="list supported models")
     p.set_defaults(func=cmd_models)
 
-    p = sub.add_parser("images", help="list knulli release images")
-    p.add_argument("--local-dir", help="also scan a local directory for images")
-    p.add_argument("--all", action="store_true", help="show non-H700 images too")
+    p = sub.add_parser("images", help="list knulli release and local images (all boards)")
+    p.add_argument("--local-dir", help="also scan a local directory for images "
+                                       "(subdirectories included)")
+    p.add_argument("--board", help="only list this board/chip, e.g. h700, a133, rk3566")
+    p.add_argument("--release-type", choices=("stable", "github", "beta", "development"),
+                   help="filter by channel; 'github' is an alias for stable public releases")
+    p.add_argument("--all", action="store_true",
+                   help="(deprecated) every board is listed by default now")
     p.set_defaults(func=cmd_images)
 
     p = sub.add_parser("download", help="download an image from the knulli releases")

@@ -122,7 +122,53 @@ def test_images_command_survives_rate_limit(monkeypatch, capsys):
         raise OSError("HTTP Error 403: rate limit exceeded")
 
     monkeypatch.setattr(c, "list_release_images", boom)
-    c.cmd_images(argparse.Namespace(local_dir=None, all=True))
+    c.cmd_images(argparse.Namespace(local_dir=None, board=None, release_type=None,
+                                    all=True))
+
+
+def test_images_command_lists_all_boards_and_filters(monkeypatch, capsys):
+    import argparse
+
+    import burner.cli as c
+
+    releases = [
+        {"name": "knulli-h700-universal-scarab-20260511.img.gz",
+         "release": "20260511", "size": 10, "universal": True},
+        {"name": "knulli-a133-powkiddy-devel-608f2ee-20261202.img.gz",
+         "release": "", "size": 20, "universal": False},
+    ]
+    monkeypatch.setattr(c, "list_release_images", lambda: releases)
+
+    def run(**kw):
+        defaults = dict(local_dir=None, board=None, release_type=None, all=False)
+        defaults.update(kw)
+        c.cmd_images(argparse.Namespace(**defaults))
+        return capsys.readouterr().out
+
+    # every board is listed by default now (no --all needed)
+    out = run()
+    assert "knulli-h700" in out and "knulli-a133" in out
+    # --board narrows to one chip
+    out = run(board="a133")
+    assert "knulli-a133" in out and "knulli-h700" not in out
+    # --release-type filters by channel; devel builds are development
+    out = run(release_type="development")
+    assert "devel" in out and "scarab" not in out
+    out = run(release_type="stable")
+    assert "scarab" in out and "devel" not in out
+
+
+def test_images_command_survives_rate_limit(monkeypatch, capsys):
+    import argparse
+
+    import burner.cli as c
+
+    def boom(*a, **k):
+        raise OSError("HTTP Error 403: rate limit exceeded")
+
+    monkeypatch.setattr(c, "list_release_images", boom)
+    c.cmd_images(argparse.Namespace(local_dir=None, board=None, release_type=None,
+                                    all=True))
     out = capsys.readouterr()
     assert "could not list releases" in out.err
     assert "No images found." in out.out
