@@ -6,6 +6,22 @@ from burner import cli
 from burner.models import SELECT
 
 
+def test_bare_invocation_launches_gui(monkeypatch):
+    """`knulli-burner` with no subcommand opens the GUI."""
+    seen = []
+    monkeypatch.setattr(cli, "cmd_gui", lambda args: seen.append(args))
+    cli.main([])
+    assert len(seen) == 1
+    assert seen[0].command == "gui"
+
+
+def test_explicit_subcommands_still_win(monkeypatch):
+    seen = []
+    monkeypatch.setattr(cli, "cmd_models", lambda args: seen.append(args))
+    cli.main(["models"])
+    assert len(seen) == 1 and seen[0].command == "models"
+
+
 def test_ensure_unmounted_auto_unmounts(monkeypatch):
     mounts = [("/dev/disk15s1", "/Volumes/KNULLI")]
 

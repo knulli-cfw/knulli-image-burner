@@ -829,6 +829,12 @@ def cmd_flash(args):
 
 
 def main(argv=None):
+    if argv is None:
+        argv = sys.argv[1:]
+    # A bare invocation launches the GUI; everything else stays an explicit
+    # subcommand so scripts and headless use are unaffected.
+    if not list(argv):
+        argv = ["gui"]
     parser = argparse.ArgumentParser(prog="knulli-burner", description="KNULLI SD card burner")
     sub = parser.add_subparsers(dest="command", required=True)
 
