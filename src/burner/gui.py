@@ -47,7 +47,8 @@ from .elevate import (
     run_flash,
 )
 from .images import DEFAULT_CACHE_DIR, list_release_images, local_images, version_label
-from .models import DEVICE_CATALOG, H700_DEVICES, SELECT, architecture
+from .models import (DEVICE_CATALOG, H700_DEVICES, SELECT, asset_covers,
+                     architecture)
 from .platform import is_linux, is_windows
 from .cli import MIN_CARD_BYTES, human
 from .rawio import is_block_device
@@ -1109,7 +1110,9 @@ QCheckBox::indicator:checked {{ background: {self._ui['accent']}; border-color: 
         h700 = slug in H700_SLUGS or slug == SELECT
         out = []
         for a in self._assets:
-            if a.get("device") == slug:
+            # per-device tokens, multi-device aliases and universal board
+            # images (same chip family) all resolve here
+            if asset_covers(a, slug):
                 out.append(a)
             elif a["universal"] and a.get("chip") == "h700" and h700:
                 # The single H700 image applies to every H700 board.
