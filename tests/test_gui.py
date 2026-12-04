@@ -934,6 +934,14 @@ def test_hover_tip_appears_only_after_a_deliberate_hover():
 
         QTest.qWait(2 * HOVER_DELAY_MS)
         assert win._hover_tip.isVisible()
+        # The overlay must stay inside the window: a top-level Tool window is
+        # positioned by the compositor on Wayland and used to land outside.
+        assert win._hover_tip.parent() is win.centralWidget()
+        tip_geo = win._hover_tip.geometry()
+        win_geo = win.geometry()
+        assert tip_geo.x() >= 0 and tip_geo.y() >= 0
+        assert tip_geo.right() <= win_geo.width(), (tip_geo, win_geo)
+        assert tip_geo.bottom() <= win_geo.height(), (tip_geo, win_geo)
 
         QCoreApplication.sendEvent(win.summary_label, QEvent(QEvent.Type.Leave))
         app.processEvents()

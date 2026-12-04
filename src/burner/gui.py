@@ -559,12 +559,13 @@ class MainWindow(QMainWindow):
         board_sec.addWidget(self.summary_label)
         layout.addLayout(board_sec)
 
-        # Floating hover tooltip (frameless Tool window, so it floats over the UI
-        # instead of being inline text).
+        # Hover tooltip as an overlay child of the central widget: a separate
+        # top-level Tool window is positioned by the compositor on Wayland, so
+        # it can land outside the app; a child always stays inside the window.
         self._tip_text = ""
-        self._hover_tip = QLabel()
-        self._hover_tip.setWindowFlags(Qt.FramelessWindowHint | Qt.Tool)
+        self._hover_tip = QLabel(self.centralWidget())
         self._hover_tip.setWordWrap(True)
+        self._hover_tip.setMaximumWidth(420)
         self._hover_tip.hide()
         self._hover_timer = QTimer(self)
         self._hover_timer.setInterval(HOVER_DELAY_MS)
@@ -830,13 +831,13 @@ QCheckBox::indicator:checked {{ background: {self._ui['accent']}; border-color: 
         tip.setText(self._tip_text)
         tip.setStyleSheet(self._tip_style())
         tip.adjustSize()
-        # Anchor it just below the summary block, clamped to the screen.
-        pos = self.summary_label.mapToGlobal(QPoint(0, self.summary_label.height() + 8))
-        screen = self.screen() or QApplication.primaryScreen()
-        geo = screen.availableGeometry()
-        x = min(max(pos.x(), geo.left()), geo.right() - tip.width())
-        y = min(max(pos.y(), geo.top()), geo.bottom() - tip.height())
+        # Anchor it just below the summary block, clamped inside the window.
+        central = self.centralWidget()
+        pos = self.summary_label.mapTo(central, QPoint(0, self.summary_label.height() + 8))
+        x = min(max(pos.x(), 4), max(4, central.width() - tip.width() - 4))
+        y = min(max(pos.y(), 4), max(4, central.height() - tip.height() - 4))
         tip.move(x, y)
+        tip.raise_()
         tip.show()
 
     def eventFilter(self, target, event):
