@@ -109,7 +109,9 @@ BADGE_BG = "#14161A"
 BADGE_BORDER = "#2E333A"
 BADGE_SIZE = 34          # px diameter of the dark circle
 BADGE_LOGO = 26          # px the bug mark is scaled to inside it
-HEADER_HEIGHT = 54
+# Just tall enough for the badge (34 px) plus its rim; the title text fits
+# inside the badge height, so the header adds no extra vertical space.
+HEADER_HEIGHT = BADGE_SIZE + 2
 # Height the log panel takes when the Details section is open; collapsed it
 # contributes nothing to the layout, so the window hugs its content.
 LOG_PANEL_HEIGHT = 140
@@ -465,9 +467,11 @@ def _badge_pixmap(logo_pix):
     painter.setRenderHint(QPainter.RenderHints.Antialiasing)
     # The circle itself is the badge: fill it dark, stroke its rim, and keep
     # the corners transparent so the badge reads as a disc, not a square.
+    # The rim is inset by 1 px: a pen straddles its path, so drawing it at
+    # the canvas edge would clip the top of the circle.
     painter.setPen(QPen(QColor(BADGE_BORDER), 1))
     painter.setBrush(QColor(BADGE_BG))
-    painter.drawEllipse(0, 0, BADGE_SIZE - 1, BADGE_SIZE - 1)
+    painter.drawEllipse(1, 1, BADGE_SIZE - 2, BADGE_SIZE - 2)
     mark = logo_pix.scaled(BADGE_LOGO, BADGE_LOGO,
                            Qt.AspectRatioMode.KeepAspectRatio,
                            Qt.TransformationMode.SmoothTransformation).toImage()
@@ -508,7 +512,7 @@ class MainWindow(QMainWindow):
         }
 
         layout = QVBoxLayout()
-        layout.setContentsMargins(24, 14, 24, 8)
+        layout.setContentsMargins(24, 8, 24, 8)
         layout.setSpacing(12)
         central = QWidget()
         central.setLayout(layout)
@@ -709,8 +713,9 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------ display helpers
     def _header(self, logo):
-        """54 px title bar: the bug mark on its own dark circular badge (always
-        dark, in both themes), the wordmark, and the version chip."""
+        """Compact title bar (badge height + rim): the bug mark on its own dark
+        circular badge (always dark, in both themes), the wordmark, and the
+        version chip."""
         pal = self.palette()
         bar = QFrame()
         bar.setFixedHeight(HEADER_HEIGHT)
@@ -720,8 +725,9 @@ class MainWindow(QMainWindow):
         h = QHBoxLayout(bar)
         # The bar already starts at the layout's 24 px margin; zeroing the
         # internal side margins keeps the badge flush with the section headers
-        # and the version chip flush with the right edge.
-        h.setContentsMargins(0, 9, 0, 9)
+        # and the version chip flush with the right edge. The 1 px top/bottom
+        # padding sits the badge right below the window's top margin.
+        h.setContentsMargins(0, 1, 0, 1)
         h.setSpacing(11)
 
         # Missing/typo'd logo file -> no badge, no error. logo=False disables it.

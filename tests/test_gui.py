@@ -641,6 +641,24 @@ def test_window_bottom_hugs_the_details_row():
     assert gap <= 12, f"dead space below Details: {gap} px"
 
 
+def test_top_margin_matches_bottom_margin():
+    """The badge rim sits as close to the top edge as the Details line sits
+    to the bottom edge — the window is vertically symmetric."""
+    from burner.gui import BADGE_SIZE, HEADER_HEIGHT
+
+    app = get_app()
+    win = MainWindow(cache_dir="/nonexistent-cache", local_dirs=(), devices=[],
+                     auto_poll=False)
+    win.show()
+    app.processEvents()
+    header = win.centralWidget().layout().itemAt(0).geometry()
+    badge_top = header.y() + (HEADER_HEIGHT - BADGE_SIZE) // 2
+    bottom = win.details_toggle.geometry().bottom()
+    top_gap = badge_top
+    bottom_gap = win.height() - bottom - 1
+    assert abs(top_gap - bottom_gap) <= 3, (top_gap, bottom_gap)
+
+
 def test_empty_progress_line_does_not_waste_a_row():
     app = get_app()
     win = MainWindow(cache_dir="/nonexistent-cache", local_dirs=(), devices=[],
