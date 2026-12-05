@@ -88,6 +88,7 @@ PHASE_LABELS = {
     "downloading": "Downloading image…",
     "decompressing": "Preparing image…",
     "flashing": "Flashing image…",
+    "flushing": "Writing to card…",
     "written": "Write complete — verifying…",
     "verifying": "Verifying read-back…",
     "pinning": "Pinning board model…",
@@ -438,12 +439,18 @@ class FlashWorker(QThread):
                     self.phase.emit("verifying")
                 elif kind == "D":
                     self.phase.emit("downloading")
+                elif kind == "U":
+                    # decompression of a cached .gz before the write starts
+                    self.phase.emit("decompressing")
                 else:
                     self.phase.emit("flashing")
                 self.progress.emit(int(parts[2]) >> 10, int(parts[3]) >> 10)
             elif line:
                 if line.startswith("  starting in"):
                     self.phase.emit("countdown")
+                elif line == "PHASE FLUSHING":
+                    # the write is done; the card is absorbing the flush/fsync
+                    self.phase.emit("flushing")
                 elif line.startswith("Downloading"):
                     self.phase.emit("downloading")
                 elif line.startswith("Decompressing"):
@@ -1437,7 +1444,7 @@ QCheckBox::indicator:checked {{ background: {self._ui['accent']}; border-color: 
         self.status_label.setText(PHASE_LABELS.get(phase, phase.capitalize()))
         if phase == "verifying":
             self.cancel_button.setText("Skip verification")
-        elif phase == "flashing":
+        elif phase in ("flashing", "flushing"):
             self.cancel_button.setText("Abort flash")
         elif phase == "countdown":
             self.cancel_button.setText("Cancel")
@@ -1477,6 +1484,15 @@ QCheckBox::indicator:checked {{ background: {self._ui['accent']}; border-color: 
                 "You can pin it later with the patch command.",
                 "Abort pinning",
             )
+        elif self.phase == "flushing":
+            # The bytes are all handed to the OS; aborting now would race the
+            # flush, so this is a wait, not an abort.
+            title, message, label = (
+                "The write is finishing?",
+                "Every byte has been written — the card is absorbing the last "
+                "of the cache. Aborting now cannot undo any of it; let it finish.",
+                "OK",
+            )
         else:
             written = human(self._done_bytes) if self._done_bytes else "nothing"
             title, message, label = (
@@ -1495,6 +1511,10 @@ QCheckBox::indicator:checked {{ background: {self._ui['accent']}; border-color: 
                 "skipping read-back verification (the flash is already complete; "
                 "the model pin will still be applied)"
             )
+        elif self.phase == "flushing":
+            # Nothing to abort: every byte is already handed to the OS and the
+            # card is draining its cache. Interrupting would only race the flush.
+            self._log("the write is finishing — letting the flush complete")
         else:
             written = human(self._done_bytes) if self._done_bytes else "nothing"
             self._log(

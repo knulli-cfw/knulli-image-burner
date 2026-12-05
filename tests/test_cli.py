@@ -336,6 +336,53 @@ def test_flash_accepts_a_card(monkeypatch, tmp_path, capsys):
     assert out_file.stat().st_size == 2048
 
 
+def test_flash_reports_decompression_and_flush_progress(tmp_path, capsys):
+    """A .gz source decompresses with its own progress channel (PROGRESS U) and
+    the flush/fsync tail announces PHASE FLUSHING, so the GUI bar never sits at
+    a stale percentage while real work happens."""
+    import gzip
+
+    payload = b"\x42" * 8192
+    image = tmp_path / "knulli-h700-rg35xx-h-scarab-20260511.img.gz"
+    with gzip.open(image, "wb") as fh:
+        fh.write(payload)
+    out_file = tmp_path / "card.bin"
+
+    cli.main(["flash", "--image", str(image), "--target-file", str(out_file),
+              "--countdown", "0", "--progress-json"])
+    out = capsys.readouterr().out
+    assert "PROGRESS U" in out, "decompression reported no progress"
+    assert "PHASE FLUSHING" in out, "flush tail was not announced"
+    # the announcement comes before the write completes, not after
+    assert out.index("PHASE FLUSHING") < out.index("Flashed")
+    assert out_file.read_bytes() == payload
+    # the flat file is cached for re-flashes and read-back repair
+    assert (tmp_path / "knulli-h700-rg35xx-h-scarab-20260511.img").exists()
+
+
+def test_flash_decompression_can_be_cancelled(tmp_path, capsys):
+    """Cancelling during decompression stops before any write and leaves no
+    half-decompressed cache file behind."""
+    import gzip
+
+    image = tmp_path / "knulli-h700-devel-608f2ee-20261201.img.gz"
+    with gzip.open(image, "wb") as fh:
+        fh.write(b"\x42" * 4096)
+    cancel = tmp_path / "cancel.txt"
+    # The sentinel exists before the run starts: decompression must notice it
+    # on its first poll and abort without touching the target.
+    cancel.write_text("cancel", encoding="utf-8")
+    out_file = tmp_path / "card.bin"
+
+    cli.main(["flash", "--image", str(image), "--target-file", str(out_file),
+              "--countdown", "0", "--progress-json", "--cancel-file", str(cancel)])
+    out = capsys.readouterr().out
+    assert "Cancelled" in out
+    assert not out_file.exists()
+    assert not (tmp_path / "knulli-h700-devel-608f2ee-20261201.img").exists()
+    assert not (tmp_path / "knulli-h700-devel-608f2ee-20261201.img.part").exists()
+
+
 def test_resolve_image_understands_relative_paths(tmp_path, monkeypatch):
     """The elevated child does not share the GUI's working directory, so a
     relative --image must be resolved absolutely instead of failing with

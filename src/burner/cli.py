@@ -13,8 +13,6 @@ from __future__ import annotations
 import argparse
 import gzip
 import os
-import shutil
-import subprocess
 import sys
 import time
 import urllib.request
@@ -672,17 +670,47 @@ def cmd_flash(args):
         print("Cancelled before anything was written.", flush=True)
         return
     source = image  # the compressed original, for the sidecar checksum
-    if image.endswith(".gz"):
-        # Uncompress once into the cache: read-back repair needs random access
-        # to the raw image, and subsequent flashes reuse the flat file.
-        flat = image[:-3]
-        if not os.path.exists(flat):
-            print(f"Decompressing {human(os.path.getsize(image))} gz into cache ...",
-                  flush=True)
-            with gzip.open(image, "rb") as src, open(flat + ".part", "wb") as dst:
-                shutil.copyfileobj(src, dst, 1 << 20)
-            os.replace(flat + ".part", flat)
-        image = flat
+    flat = None
+    try:
+        if image.endswith(".gz"):
+            # Uncompress once into the cache: read-back repair needs random access
+            # to the raw image, and subsequent flashes reuse the flat file. This is
+            # minutes of CPU on a big image, so it reports its own progress — the
+            # bar would otherwise sit at whatever the download left behind.
+            flat = image[:-3]
+            if not os.path.exists(flat):
+                comp_size = os.path.getsize(image)
+                print(f"Decompressing {human(comp_size)} gz into cache ...", flush=True)
+                # The decompressed size is unknown up front; report against the
+                # compressed size so the bar still moves monotonically towards 100%
+                # (gzip text/images expand well past 1:1, so it saturates early —
+                # the phase label carries the real state).
+                def unprogress(done, _total):
+                    if cancel():
+                        raise Cancelled("decompression cancelled")
+                    if args.progress_json:
+                        print(f"PROGRESS U {done} {comp_size}", flush=True)
+
+                with gzip.open(image, "rb") as src, open(flat + ".part", "wb") as dst:
+                    while True:
+                        if cancel():
+                            raise Cancelled("decompression cancelled")
+                        block = src.read(1 << 20)
+                        if not block:
+                            break
+                        dst.write(block)
+                        unprogress(dst.tell(), comp_size)
+                os.replace(flat + ".part", flat)
+            image = flat
+    except Cancelled:
+        # A half-decompressed cache file must not survive a cancel.
+        if flat:
+            try:
+                os.remove(flat + ".part")
+            except OSError:
+                pass
+        print("Cancelled before anything was written.", flush=True)
+        return
     image_size = os.path.getsize(image)
     print(f"Image : {image} ({human(image_size)})")
     print(f"Target: {target}")
@@ -759,11 +787,20 @@ def cmd_flash(args):
 
     written = 0
     records = []
+
+    def announce_flush():
+        # The last chunks are in the page cache; pushing them to the card can
+        # take tens of seconds. Announce it so the GUI does not sit at 100%
+        # "Flashing image…" while the flush runs.
+        if args.progress_json:
+            print("PHASE FLUSHING", flush=True)
+
     try:
         with open_image(image) as src, open_target(write_target) as dst:
             written, records = flash(src, dst, progress=progress_cb,
                                      should_cancel=cancel,
-                                     recovery=write_recovery(write_target))
+                                     recovery=write_recovery(write_target),
+                                     pre_flush=announce_flush)
         if written < image_size:
             print(f"\nFlash interrupted after {human(written)} — the target is partially "
                   "written. Re-flash to recover.", flush=True)

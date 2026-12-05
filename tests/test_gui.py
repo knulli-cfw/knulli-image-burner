@@ -586,7 +586,9 @@ def test_worker_parses_download_and_stage_lines():
     script = (
         "import sys\n"
         "for line in ['Downloading knulli.img.gz', 'PROGRESS D 512 1024', "
-        "'Flashed 1024', 'PROGRESS V 1024 1024', 'Pinned boot partition', 'Done.']:\n"
+        "'Decompressing 2.1 GB gz into cache ...', 'PROGRESS U 512 1024', "
+        "'Flashed 1024', 'PHASE FLUSHING', 'PROGRESS V 1024 1024', "
+        "'Pinned boot partition', 'Done.']:\n"
         "    print(line)\n"
     )
     worker = FlashWorker([sys.executable, "-c", script], elevate=False)
@@ -596,7 +598,9 @@ def test_worker_parses_download_and_stage_lines():
     worker.progress.connect(progress.append)
     worker.run()
     assert "downloading" in phases
+    assert "decompressing" in phases
     assert "written" in phases
+    assert "flushing" in phases
     assert "verifying" in phases
     assert "pinning" in phases
     assert phases[-1] == "done"

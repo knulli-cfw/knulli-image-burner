@@ -10,7 +10,7 @@ CHUNK = 8 * 1024 * 1024  # 8 MiB
 
 
 def flash(source, target, chunk=CHUNK, progress=None, should_cancel=None,
-          recovery=None, retries=3):
+          recovery=None, retries=3, pre_flush=None):
     """Write `source` to `target` (both file-like binary streams).
 
     Returns (bytes_written, list of (offset, length, sha256) chunk records).
@@ -24,6 +24,10 @@ def flash(source, target, chunk=CHUNK, progress=None, should_cancel=None,
     ERROR_ACCESS_DENIED (`[Errno 9] Bad file descriptor` through CPython) - the
     write would stop dead at the partition boundary. Re-locking the volumes and
     retrying the chunk is what makes such a flash finish.
+
+    `pre_flush` is called after the last chunk but before flush()/fsync(): on a
+    big image that tail can take tens of seconds, and callers use it to announce
+    the phase so progress UIs do not sit at 100% while the card drains.
     """
     records = []
     offset = 0
@@ -47,6 +51,8 @@ def flash(source, target, chunk=CHUNK, progress=None, should_cancel=None,
         offset += len(data)
         if progress:
             progress(offset, len(data))
+    if pre_flush:
+        pre_flush()
     target.flush()
     try:
         os.fsync(target.fileno())
