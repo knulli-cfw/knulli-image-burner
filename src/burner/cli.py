@@ -46,6 +46,7 @@ from .images import (
     open_image,
     release_type,
     sidecar_checksum,
+    ssl_context,
     check_stream,
 )
 from .models import CHIP_LABELS, DEVICE_CATALOG, H700_DEVICES, SELECT, chip_family, logo_for
@@ -192,7 +193,9 @@ def resolve_image(spec, progress=None):
                     size_hint = a.get("size")
                     if a.get("sidecar"):
                         sc = a["sidecar"]
-                        with urllib.request.urlopen(sc["url"], timeout=15) as resp:
+                        with urllib.request.urlopen(
+                            sc["url"], timeout=15, context=ssl_context(),
+                        ) as resp:
                             expected = (sc["algo"], resp.read().strip().split()[0])
                     break
         except Exception:
@@ -297,7 +300,9 @@ def cmd_download(args):
         print(f"Fetching {sidecar['algo']} sidecar ...")
         import urllib.request
 
-        with urllib.request.urlopen(sidecar["url"], timeout=15) as resp:
+        with urllib.request.urlopen(
+            sidecar["url"], timeout=15, context=ssl_context(),
+        ) as resp:
             expected = (sidecar["algo"], resp.read().strip().split()[0])
 
     def progress(done, total):

@@ -3,7 +3,9 @@ name = "knulli-image-burner"
 version = "0.1.0"
 description = "KNULLI SD card burner: flash the universal H700 image and pin the board model"
 requires-python = ">=3.10"
-dependencies = []
+# certifi: the CA bundle for HTTPS in frozen builds, where the platform's
+# OpenSSL has no certificate paths (see burner.images.ssl_context).
+dependencies = ["certifi"]
 
 [project.scripts]
 knulli-burner = "burner.cli:main"

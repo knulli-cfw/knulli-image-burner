@@ -12,11 +12,29 @@ import gzip
 import hashlib
 import json
 import os
+import ssl
 import time
 import urllib.request
 
 RELEASES_API = "https://api.github.com/repos/knulli-cfw/knulli-linux/releases"
 USER_AGENT = "knulli-burner/0.1"
+
+
+def ssl_context():
+    """TLS context carrying our own CA bundle, for every urlopen in the app.
+
+    A frozen (PyInstaller) app has no system OpenSSL certificate paths — on
+    macOS the python.org build does not even register them until its
+    "Install Certificates" post-install step is run — so verification fails
+    with CERTIFICATE_VERIFY_FAILED unless we ship a trust store. certifi's
+    cacert.pem is bundled into the executable by PyInstaller's certifi hook;
+    fall back to the platform defaults when certifi is absent (source runs).
+    """
+    try:
+        import certifi
+        return ssl.create_default_context(cafile=certifi.where())
+    except ImportError:
+        return ssl.create_default_context()
 DEFAULT_CACHE_DIR = os.path.expanduser("~/.knulli-burner/images")
 # The release listing itself is cached on disk: GitHub's unauthenticated API
 # rate-limits (HTTP 403) after ~60 calls/hour, so the app must fetch it at
@@ -158,7 +176,7 @@ def list_release_images(force=False, cache_path=None, max_age=RELEASE_CACHE_TTL)
     try:
         with urllib.request.urlopen(
             urllib.request.Request(RELEASES_API, headers={"User-Agent": USER_AGENT}),
-            timeout=15,
+            timeout=15, context=ssl_context(),
         ) as resp:
             releases = json.loads(resp.read())
     except OSError:
@@ -283,7 +301,7 @@ def download_image(url, dest, expected=None, size_hint=None, progress=None):
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     if start:
         req.add_header("Range", f"bytes={start}-")
-    resp = urllib.request.urlopen(req, timeout=60)
+    resp = urllib.request.urlopen(req, timeout=60, context=ssl_context())
     try:
         content_len = int(resp.headers.get("Content-Length") or 0)
         partial = resp.status == 206
