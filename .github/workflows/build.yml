@@ -44,37 +44,51 @@ jobs:
         if: matrix.os == 'windows-latest'
         run: $env:QT_QPA_PLATFORM="offscreen"; python -m burner.cli gui --selftest
 
-  # PyInstaller bundles the build host's system libraries (libglib, libGL, ...)
-  # into the one-file binary, and they carry whatever glibc symbol versions the
-  # host has. The current ubuntu-latest image is newer than most distros ship,
-  # so a binary built directly on it fails elsewhere with "GLIBC_2.43 not
-  # found". Building inside an Ubuntu 22.04 container pins the floor at glibc
-  # 2.35: anything from Ubuntu 22.04 / Debian 12 (2022) onward can run it.
+  # PyInstaller bundles the build host's system libraries (libglib, libGL,
+  # libstdc++, ...) into the one-file binary, and they carry whatever glibc
+  # symbol versions the host has. The current ubuntu-latest image is newer than
+  # most distros ship, so a binary built directly on it fails elsewhere with
+  # "GLIBC_2.43 not found". Building inside an Ubuntu 22.04 container pins the
+  # floor at glibc 2.35: anything from Ubuntu 22.04 / Debian 12 (2022) onward
+  # can run it — verified by running the built binary's selftest inside a bare
+  # ubuntu:22.04 container. Newer bases were tried and rejected: e.g.
+  # python:3.12-bookworm builds fine, but its bundled libstdc++ alone requires
+  # GLIBC_2.36, so the binary would not start on Ubuntu 22.04.
   build-linux:
     needs: test
     runs-on: ubuntu-latest
     container: ubuntu:22.04
     steps:
       - name: Install build prerequisites
-        # git for actions/checkout, ca-certificates so that git can verify
-        # github.com's TLS certificate (the bare image ships no CA bundle),
-        # binutils (objdump) for PyInstaller's binary dependency analysis; the
-        # rest are the libraries PyInstaller must collect (and that the
-        # offscreen selftest loads) — all from 22.04, so their glibc symbol
-        # requirements stay at or below 2.35.
+        # git for actions/checkout, ca-certificates so that git and curl can
+        # verify TLS (the bare image ships no CA bundle), binutils (objdump)
+        # for PyInstaller's binary dependency analysis, curl for the uv
+        # installer; the rest are the libraries PyInstaller must collect (and
+        # that the offscreen selftest loads) — all from 22.04, so their glibc
+        # symbol requirements stay at or below 2.35.
         run: |
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            git ca-certificates binutils libegl1 libgl1 libxkbcommon-x11-0 \
+            git ca-certificates binutils curl libegl1 libgl1 libxkbcommon-x11-0 \
             libxkbcommon0 libdbus-1-3 libglib2.0-0 libfontconfig1 libfreetype6 \
             libxrender1
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - run: pip install -e ".[gui]" pyinstaller
+      # Portable CPython 3.12 via uv rather than actions/setup-python, whose
+      # PATH handling in container jobs left `pip` not found on a later step.
+      # This is the exact toolchain the local ubuntu:22.04 verification ran
+      # with (build + GUI selftest inside the 2.35 container).
+      - name: Install Python and build dependencies
+        run: |
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          export PATH="$HOME/.local/bin:$PATH"
+          uv python install 3.12
+          uv venv /opt/venv --python 3.12
+          . /opt/venv/bin/activate
+          uv pip install -e ".[gui]" pyinstaller
       - name: Build binary
-        run: pyinstaller -y knulli-burner.spec   # bundles knulli-logo.png + icon
+        run: |
+          . /opt/venv/bin/activate
+          pyinstaller -y knulli-burner.spec   # bundles knulli-logo.png + icon
       - name: Smoke test binary
         run: |
           ./dist/knulli-burner models
