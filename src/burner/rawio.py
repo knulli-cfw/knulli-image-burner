@@ -25,7 +25,7 @@ import os
 import struct
 import time
 
-from .platform import is_windows
+from .platform import is_macos, is_windows
 
 SECTOR = 512
 
@@ -414,15 +414,29 @@ class SectorStream:
 
 
 def open_target_stream(target, mode="r+b", size=None):
-    """Open a flash target, wrapping Windows raw drives in a SectorStream.
+    """Open a flash target, wrapping raw devices in a SectorStream.
 
     `size` is the device size in bytes. The geometry IOCTL is not implemented by
     every USB reader ("not supported on removable media"), so the caller can
     pass the size it got from `Get-Disk`; without it SectorStream falls back to
     unbounded reads, which is fine for flashing but not for SEEK_END.
+
+    macOS /dev/rdiskN has the same rule as Windows raw drives — verified on
+    real hardware (2026-12-05): every read and write must start on a 512-byte
+    boundary *and* run whole sectors long, anything else fails with EINVAL.
+    The FAT patcher's surgical writes (32-byte directory entries, single-byte
+    delete markers) would all be rejected, so raw devices get the same
+    sector-stitching wrapper Windows uses. Plain files have no such rule and
+    stay unwrapped; aligned full-sector writes pass through SectorStream
+    untouched, so bulk flashing keeps its speed.
     """
     if _is_windows_raw_path(target):
         geo_size, sector = disk_geometry(target)
         fh = open_raw_handle(target)
         return SectorStream(fh, sector=sector, size=size or geo_size or None)
+    if is_macos() and target.startswith("/dev/rdisk"):
+        # Unbuffered: SectorStream does its own sector-aligned I/O; Python's
+        # buffer would only add a second (misaligned) layer on top.
+        fh = open(target, mode, buffering=0)
+        return SectorStream(fh, sector=SECTOR, size=size or None)
     return open(target, mode)

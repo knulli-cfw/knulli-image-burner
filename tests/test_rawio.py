@@ -231,6 +231,113 @@ def test_fat_patch_through_sector_stream_matches_a_plain_write(monkeypatch):
         assert state["extlinux_default"] == "rg-cubexx"
 
 
+class _RdiskLike:
+    """A file-like object enforcing the macOS /dev/rdiskN rules measured on
+    real hardware (2026-12-05): every read and write must start on a 512-byte
+    boundary *and* run whole sectors long — anything else fails with EINVAL.
+    lseek(SEEK_END) reports 0, like the raw device does."""
+
+    def __init__(self, path):
+        self.fh = open(path, "r+b", buffering=0)
+        self.pos = 0
+        self.size = os.path.getsize(path)
+        self.violations = []
+
+    def _check(self, off, n, kind):
+        if off % 512 or n % 512:
+            self.violations.append((kind, off, n))
+            raise OSError(22, "Invalid argument")
+
+    def seek(self, off, whence=os.SEEK_SET):
+        if whence == os.SEEK_END:
+            return 0
+        if whence == os.SEEK_CUR:
+            off += self.pos
+        self.fh.seek(off)
+        self.pos = off
+        return off
+
+    def tell(self):
+        return self.pos
+
+    def read(self, n=-1):
+        if n < 0:
+            n = self.size - self.pos
+        self._check(self.pos, n, "read")
+        data = self.fh.read(n)
+        self.pos += len(data)
+        return data
+
+    def write(self, b):
+        self._check(self.pos, len(b), "write")
+        n = self.fh.write(bytes(b))
+        self.pos += n
+        return n
+
+    def flush(self):
+        self.fh.flush()
+
+    def close(self):
+        self.fh.close()
+
+
+def test_macos_raw_device_gets_sector_stitched_io(monkeypatch, tmp_path):
+    r"""Regression for the real-hardware flash failure on macOS (2026-12-05).
+
+    /dev/rdiskN rejects any read or write whose offset or length is not a
+    multiple of 512 with EINVAL — including the FAT patcher's 32-byte directory
+    entries and single-byte delete markers. open_target_stream must therefore
+    wrap macOS raw devices in SectorStream, exactly like Windows raw drives;
+    before that fix the pin step died with OSError [Errno 22] after a
+    successful 5.5 GB flash. Plain files keep the unwrapped path (no rule).
+    """
+    from burner import rawio
+
+    path = make_knulli_fat(os.path.join(tmp_path, "card.bin"))
+    seed_knulli_boot_files(path)
+    fake_dev = "/dev/rdisk99"
+    opened = []
+
+    real_open = open
+
+    def fake_open(target, mode="r+b", *args, **kwargs):
+        if target != fake_dev:
+            return real_open(target, mode, *args, **kwargs)
+        buffering = kwargs.get("buffering", args[0] if args else -1)
+        assert buffering == 0, "raw devices must be opened unbuffered"
+        sim = _RdiskLike(path)
+        opened.append(sim)
+        return sim
+
+    monkeypatch.setattr(rawio, "is_macos", lambda: True)
+    monkeypatch.setattr("builtins.open", fake_open)
+
+    stream = rawio.open_target_stream(fake_dev, size=os.path.getsize(path))
+    assert isinstance(stream, SectorStream)
+    patch_boot_partition(stream, "rg34xx")
+    stream.close()
+
+    sim = opened[0]
+    assert sim.violations == [], f"unaligned/short I/O reached the device: {sim.violations}"
+    with real_open(path, "rb") as fh:
+        state = show_boot_partition_state(fh)
+    assert state["knulli.device"] == "rg34xx"
+
+
+def test_plain_files_are_not_wrapped_in_a_sector_stream(monkeypatch, tmp_path):
+    """--target-file and test fixtures are ordinary files: no alignment rule,
+    so they must keep the plain buffered open (and stay fast for big writes)."""
+    from burner import rawio
+
+    path = str(tmp_path / "card.bin")
+    with open(path, "wb") as fh:
+        fh.write(b"\x00" * 4096)
+    monkeypatch.setattr(rawio, "is_macos", lambda: True)
+    stream = rawio.open_target_stream(path, size=4096)
+    assert not isinstance(stream, SectorStream)
+    stream.close()
+
+
 def test_write_probe_only_applies_to_windows_physical_drives():
     r"""`probe_write_denied` is how the burner checks that the dismount really
     took effect. It must be a no-op for anything that is not a Windows physical
