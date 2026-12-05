@@ -67,18 +67,39 @@ def write_ico(path: Path) -> None:
 
 
 def write_icns(path: Path) -> None:
-    """ICNS is 'iCNS' + total length, then 'type' + length + PNG payload."""
+    """Build the ICNS with Apple's own iconutil.
+
+    The container used to be assembled by hand; that produced a file iconutil
+    (and therefore LaunchServices/Finder) would not accept, so the app showed
+    a generic icon. Generating an iconset and letting iconutil pack it is the
+    supported route and guarantees a valid result. iconutil needs the exact
+    filenames below to map each PNG to its icon type.
+    """
+    import io
+    import shutil
+    import subprocess
+    import tempfile
+
     base = base_icon(SIZE)
-    entries = []
-    for kind, px in ((b"ic07", 128), (b"ic08", 256), (b"ic09", 512), (b"ic10", 1024)):
-        import io
-        buf = io.BytesIO()
-        base.resize((px, px), Image.LANCZOS).save(buf, format="PNG")
-        data = buf.getvalue()
-        entries.append(kind + len(data).to_bytes(4, "big") + data)
-    body = b"".join(entries)
-    with open(path, "wb") as fh:
-        fh.write(b"iCNS" + (8 + len(body)).to_bytes(4, "big") + body)
+    # iconset filename -> pixel size; iconutil derives the icNS type from it.
+    named = {
+        "icon_16x16.png": 16, "icon_16x16@2x.png": 32,
+        "icon_32x32.png": 32, "icon_32x32@2x.png": 64,
+        "icon_128x128.png": 128, "icon_128x128@2x.png": 256,
+        "icon_256x256.png": 256, "icon_256x256@2x.png": 512,
+        "icon_512x512.png": 512, "icon_512x512@2x.png": 1024,
+    }
+    with tempfile.TemporaryDirectory() as td:
+        iconset = Path(td) / "icon.iconset"
+        iconset.mkdir()
+        for fname, px in named.items():
+            buf = io.BytesIO()
+            base.resize((px, px), Image.LANCZOS).save(buf, format="PNG")
+            (iconset / fname).write_bytes(buf.getvalue())
+        if shutil.which("iconutil") is None:
+            raise SystemExit("iconutil not found — this must run on macOS")
+        subprocess.run(["iconutil", "-c", "icns", str(iconset), "-o", str(path)],
+                       check=True)
 
 
 if __name__ == "__main__":

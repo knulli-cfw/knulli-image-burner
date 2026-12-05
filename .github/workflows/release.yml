@@ -40,6 +40,14 @@ jobs:
           cp README.md package/ 2>/dev/null || true
           tar -czf "knulli-burner-${VERSION}-linux.tar.gz" -C package .
           sha256sum "knulli-burner-${VERSION}-linux.tar.gz" > linux-sha256.txt
+      - name: Build macOS app bundle
+        if: matrix.os == 'macos-latest'
+        shell: bash
+        run: |
+          # Windowed PyInstaller build inside "Knulli Burner.app" (Finder/Dock
+          # friendly, no terminal on launch); tools/make_mac_app.py ad-hoc signs it.
+          python tools/make_mac_app.py --dest dist
+          QT_QPA_PLATFORM=offscreen "dist/Knulli Burner.app/Contents/MacOS/knulli-burner" gui --selftest
       - name: Package macOS (zip)
         if: matrix.os == 'macos-latest'
         shell: bash
@@ -50,9 +58,12 @@ jobs:
           codesign -s - dist/knulli-burner || true
           mkdir package
           cp dist/knulli-burner knulli-icon.png package/
+          # Plain zip preserves the bundle fine (verified: signature survives);
+          # -y keeps any symlinks as symlinks just in case.
+          cp -R "dist/Knulli Burner.app" package/
           [ -f LICENSE ] && cp LICENSE package/
           cp README.md package/ 2>/dev/null || true
-          zip -r "knulli-burner-${VERSION}-macos.zip" package
+          zip -ry "knulli-burner-${VERSION}-macos.zip" package
           shasum -a 256 "knulli-burner-${VERSION}-macos.zip" > macos-sha256.txt
       - name: Package Windows (zip)
         if: matrix.os == 'windows-latest'
