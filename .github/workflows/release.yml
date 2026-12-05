@@ -4,8 +4,51 @@ on:
   push:
     tags: ["v*"]
 
+# A release is tied to a tag (the version/filename come from GITHUB_REF), so this
+# workflow is tag-triggered only; use build.yml's workflow_dispatch for an
+# on-demand, non-publishing build. Default to read-only; only the publish job
+# below needs to write a release.
+permissions:
+  contents: read
+
 jobs:
+  version-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Tag and package version must agree
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF#refs/tags/}"; TAG="${TAG#v}"
+          # Read both version sources from the checkout (never a possibly-stale
+          # installed package) and require the tag, pyproject and __init__ to agree.
+          PYPROJ=$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml","rb"))["project"]["version"])')
+          INIT=$(PYTHONPATH=src python -c 'from burner import __version__; print(__version__)')
+          echo "tag:       $TAG"
+          echo "pyproject: $PYPROJ"
+          echo "__init__:  $INIT"
+          fail=0
+          if [ "$TAG" != "$PYPROJ" ]; then
+            echo "::error::tag v$TAG does not match pyproject.toml version $PYPROJ"
+            fail=1
+          fi
+          if [ "$TAG" != "$INIT" ]; then
+            echo "::error::tag v$TAG does not match src/burner/__init__.py __version__ '$INIT'"
+            fail=1
+          fi
+          if [ "$PYPROJ" != "$INIT" ]; then
+            echo "::error::pyproject.toml ($PYPROJ) and __init__.__version__ ($INIT) disagree"
+            fail=1
+          fi
+          exit $fail
+
   build:
+    needs: version-check
+    permissions:
+      contents: read
     strategy:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
@@ -29,6 +72,9 @@ jobs:
           $env:QT_QPA_PLATFORM="offscreen"
           dist\knulli-burner.exe models
           dist\knulli-burner.exe gui --selftest
+      - name: Verify exe icon (Windows)
+        if: matrix.os == 'windows-latest'
+        run: python tools/check_exe_icon.py dist/knulli-burner.exe
       - name: Package Linux (tar.gz)
         if: matrix.os == 'ubuntu-latest'
         shell: bash
@@ -87,6 +133,11 @@ jobs:
   publish:
     needs: build
     runs-on: ubuntu-latest
+    # softprops/action-gh-release creates the release, so it needs write
+    # access to the repo contents; without an explicit grant the default
+    # (read-only) token makes the publish step fail with 403.
+    permissions:
+      contents: write
     steps:
       - uses: actions/download-artifact@v4
         with:

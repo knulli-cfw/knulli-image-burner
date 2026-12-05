@@ -3,6 +3,12 @@ name: knulli-image-burner builds
 on:
   push:
   pull_request:
+  workflow_dispatch:
+
+# Both jobs only read the checkout and upload artifacts; nothing here publishes
+# a release, so a read-only token is enough.
+permissions:
+  contents: read
 
 jobs:
   test:
@@ -59,6 +65,9 @@ jobs:
           dist\knulli-burner.exe models
           dist\knulli-burner.exe devices
           dist\knulli-burner.exe gui --selftest
+      - name: Verify exe icon (Windows)
+        if: matrix.os == 'windows-latest'
+        run: python tools/check_exe_icon.py dist/knulli-burner.exe
       - uses: actions/upload-artifact@v4
         with:
           name: knulli-burner-${{ matrix.os }}
