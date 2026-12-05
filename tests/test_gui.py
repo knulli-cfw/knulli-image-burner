@@ -1,3 +1,4 @@
+import json
 import os
 import sys
 import tempfile
@@ -121,10 +122,14 @@ def test_gui_window_smoke():
         {"path": "/dev/sdy", "name": "sdy", "size": 4 * 1024**3, "removable": True},
     ]
     win = MainWindow(cache_dir="/nonexistent-cache", local_dirs=(), devices=fake_devices)
-    # model list contains every H700 slug plus generic select
+    # model list contains every branded catalog device plus generic select;
+    # unbranded "Generic ..." boards are not offered as handsets
     slugs = {win.handset_combo.itemData(i) for i in range(win.handset_combo.count())}
     assert SELECT in slugs
     assert "rg-cubexx" in slugs
+    assert "miyoo-flip" in slugs and "rp5" in slugs
+    for hidden in ("r36s", "ps5000", "miniloong", "helegaly-action-pi"):
+        assert hidden not in slugs, f"{hidden} should not be a device choice"
     assert win.device_combo.count() == 2
     win.device_combo.setCurrentIndex(0)
     info = win.device_info.text()
@@ -132,6 +137,97 @@ def test_gui_window_smoke():
     win.device_combo.setCurrentIndex(1)
     assert "16 GB minimum" in win.device_info.text()
     app.processEvents()
+
+
+def test_device_combo_hides_image_tokens_and_generic_boards():
+    """Local image tokens are not handsets.
+
+    Multi-device group builds (`trimui`, `tsp`), board-image tokens
+    (`rk3566`), misspelled aliases and underscore variants of catalog slugs
+    must not appear as device choices; they resolve to real devices through
+    asset_covers() when the matching device is selected. A genuinely new
+    per-device image (miyoo-a30) still shows up.
+    """
+    import json
+
+    app = get_app()
+    with tempfile.TemporaryDirectory() as tmp:
+        cache = os.path.join(tmp, "cache")
+        imgs = os.path.join(tmp, "imgs")
+        os.makedirs(cache)
+        os.makedirs(imgs)
+        # deterministic: no network release list
+        with open(os.path.join(cache, "releases.json"), "w") as fh:
+            json.dump({"fetched_at": time.time(), "assets": []}, fh)
+        for name in (
+            "knulli-a133-trimui-devel-608f2ee-20261202.img.gz",
+            "knulli-a133-tsp-devel-608f2ee-20261202.img.gz",
+            "knulli-rk3568-rk3566-devel-608f2ee-20261202.img.gz",
+            "knulli-t527-helegany-action-pi-beta-20260921.img.gz",
+            "knulli-rk3128-powkiddy_a13-scarab-20260511.img.gz",
+            "knulli-sunxi_r16-miyoo-a30-devel-763ccce-20261027.img.gz",
+        ):
+            open(os.path.join(imgs, name), "wb").write(b"x")
+        win = MainWindow(cache_dir=cache, local_dirs=(imgs,),
+                         devices=[], auto_poll=False)
+        slugs = [win.handset_combo.itemData(i)
+                 for i in range(win.handset_combo.count())]
+
+        for token in ("trimui", "tsp", "rk3566", "helegany-action-pi"):
+            assert token not in slugs, f"image token {token!r} listed as a device"
+        # the underscore variant normalises onto the catalog slug: one entry
+        assert slugs.count("powkiddy-a13") == 1
+        # a real device absent from the catalog is still offered
+        assert "miyoo-a30" in slugs
+
+        # the group image resolves under its real devices, not under a token
+        win.handset_combo.setCurrentIndex(win.handset_combo.findData("trimui-brick"))
+        names = [win.version_combo.itemData(i)["name"]
+                 for i in range(win.version_combo.count())]
+        assert "knulli-a133-trimui-devel-608f2ee-20261202.img.gz" in names
+
+
+def test_device_without_image_disables_flash(tmp_path):
+    """A catalog device knulli publishes no image for (e.g. the ATM7039 RG35XX)
+    shows a 'No image available' placeholder, an N/A summary with its real
+    architecture, and a disabled Flash button even with a target card picked."""
+    app = get_app()
+    cache = os.path.join(str(tmp_path), "cache")
+    os.makedirs(cache)
+    with open(os.path.join(cache, "releases.json"), "w") as fh:
+        json.dump({"fetched_at": time.time(), "assets": []}, fh)
+    win = MainWindow(cache_dir=cache, local_dirs=(), devices=[
+        {"path": "/dev/sdz", "name": "sdz", "size": 32 * 1024**3, "removable": True},
+    ], auto_poll=False)
+
+    idx = win.handset_combo.findData("rg35xx")
+    assert idx >= 0, "RG35XX (ATM7039) missing from device list"
+    win.handset_combo.setCurrentIndex(idx)
+
+    # the image selector says so explicitly instead of being silently empty
+    assert win.version_combo.count() == 1
+    assert win.version_combo.itemText(0) == "No image available"
+    assert win.version_combo.currentData() is None
+
+    # the summary still describes the hardware, with N/A where an image would be
+    summary = win.summary_label.text()
+    assert "Actions ATM7039" in summary
+    assert "File: N/A" in summary and "Release: N/A" in summary
+
+    # a target card alone must not enable Flash
+    win.device_combo.setCurrentIndex(0)
+    assert not win.flash_button.isEnabled()
+
+    # switching to a device that does have an image re-enables it
+    imgs = os.path.join(str(tmp_path), "imgs")
+    os.makedirs(imgs)
+    with open(os.path.join(imgs, "knulli-h700-rg35xx-h-scarab-20260511.img.gz"), "wb") as fh:
+        fh.write(b"x")
+    win.local_dirs = (imgs,)
+    win.refresh_images()
+    win.handset_combo.setCurrentIndex(win.handset_combo.findData("rg35xx-h"))
+    assert win.version_combo.currentData() is not None
+    assert win.flash_button.isEnabled()
 
 
 def test_confirm_dialog_cancel():
@@ -240,13 +336,33 @@ def test_cancel_skips_verification_but_write_is_complete():
         assert any("Verification cancelled" in line for line in lines)
 
 
-def test_poll_detects_swap_same_path():
+def flashable_window(tmp_path, **kwargs):
+    """A MainWindow with one universal H700 image on disk and an H700 handset
+    selected, so picking a target card enables Flash. Polling/toggle tests only
+    exercise the target side but Flash now requires an image too."""
+    cache = os.path.join(str(tmp_path), "cache")
+    imgs = os.path.join(str(tmp_path), "imgs")
+    os.makedirs(cache, exist_ok=True)
+    os.makedirs(imgs, exist_ok=True)
+    # deterministic: no network release list
+    with open(os.path.join(cache, "releases.json"), "w") as fh:
+        json.dump({"fetched_at": time.time(), "assets": []}, fh)
+    with open(os.path.join(imgs, "knulli-h700-devel-608f2ee-20261201.img.gz"), "wb") as fh:
+        fh.write(b"x")
+    win = MainWindow(cache_dir=cache, local_dirs=(imgs,), **kwargs)
+    idx = win.handset_combo.findData("rg35xx-h")
+    assert idx >= 0
+    win.handset_combo.setCurrentIndex(idx)
+    return win
+
+
+def test_poll_detects_swap_same_path(tmp_path):
     app = get_app()
     state = {"devices": [
         {"path": "/dev/sdh", "name": "sdh", "size": 64 * 1024**3, "removable": True},
     ]}
-    win = MainWindow(cache_dir="/nonexistent-cache", local_dirs=(),
-                     device_scanner=lambda: list(state["devices"]), auto_poll=False)
+    win = flashable_window(tmp_path, device_scanner=lambda: list(state["devices"]),
+                           auto_poll=False)
     win.device_combo.setCurrentIndex(0)
     assert win.flash_button.isEnabled()
     assert "64.0 GB" in win.device_info.text()
@@ -265,13 +381,13 @@ def test_poll_detects_swap_same_path():
     assert "32.0 GB" in win.device_info.text()
 
 
-def test_poll_detects_card_removed():
+def test_poll_detects_card_removed(tmp_path):
     app = get_app()
     state = {"devices": [
         {"path": "/dev/sdh", "name": "sdh", "size": 32 * 1024**3, "removable": True},
     ]}
-    win = MainWindow(cache_dir="/nonexistent-cache", local_dirs=(),
-                     device_scanner=lambda: list(state["devices"]), auto_poll=False)
+    win = flashable_window(tmp_path, device_scanner=lambda: list(state["devices"]),
+                           auto_poll=False)
     win.device_combo.setCurrentIndex(0)
     state["devices"] = []
     win.poll_devices()          # first miss: not yet conclusive
@@ -281,15 +397,15 @@ def test_poll_detects_card_removed():
     assert "removed" in win.log.toPlainText()
 
 
-def test_poll_ignores_a_single_transient_scan_failure():
+def test_poll_ignores_a_single_transient_scan_failure(tmp_path):
     r"""Get-Disk/`diskutil` occasionally returns nothing for a poll. Reporting the
     card as "removed" on the first hiccup aborted a real flash, so one miss is
     tolerated."""
     app = get_app()
     card = {"path": "/dev/sdh", "name": "sdh", "size": 32 * 1024**3, "removable": True}
     state = {"devices": [card]}
-    win = MainWindow(cache_dir="/nonexistent-cache", local_dirs=(),
-                     device_scanner=lambda: list(state["devices"]), auto_poll=False)
+    win = flashable_window(tmp_path, device_scanner=lambda: list(state["devices"]),
+                           auto_poll=False)
     win.device_combo.setCurrentIndex(0)
     state["devices"] = []
     win.poll_devices()
@@ -301,13 +417,13 @@ def test_poll_ignores_a_single_transient_scan_failure():
     assert win._miss_counts.get("/dev/sdh") == 0
 
 
-def test_poll_new_card_keeps_selection():
+def test_poll_new_card_keeps_selection(tmp_path):
     app = get_app()
     state = {"devices": [
         {"path": "/dev/sdh", "name": "sdh", "size": 32 * 1024**3, "removable": True},
     ]}
-    win = MainWindow(cache_dir="/nonexistent-cache", local_dirs=(),
-                     device_scanner=lambda: list(state["devices"]), auto_poll=False)
+    win = flashable_window(tmp_path, device_scanner=lambda: list(state["devices"]),
+                           auto_poll=False)
     win.device_combo.setCurrentIndex(0)
     state["devices"].append(
         {"path": "/dev/sdi", "name": "sdi", "size": 64 * 1024**3, "removable": True}
@@ -723,9 +839,9 @@ def test_target_row_right_edge_lines_up_under_refresh():
     assert win.unmount_button.width() == UNMOUNT_BUTTON_WIDTH
 
 
-def test_options_toggles_share_one_line_with_small_text():
+def test_options_toggles_share_one_line_with_small_text(tmp_path):
     app = get_app()
-    win = MainWindow(cache_dir="/nonexistent-cache", local_dirs=(), devices=[
+    win = flashable_window(tmp_path, devices=[
         {"path": "/dev/sdz", "name": "sdz", "size": 32 * 1024**3, "removable": True},
     ], auto_poll=False)
     assert win.show_all_check.text() == "All drives"

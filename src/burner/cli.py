@@ -50,7 +50,7 @@ from .images import (
     sidecar_checksum,
     check_stream,
 )
-from .models import H700_DEVICES, SELECT
+from .models import CHIP_LABELS, DEVICE_CATALOG, H700_DEVICES, SELECT, chip_family, logo_for
 from .platform import is_macos, is_windows
 from .gpt import GptError, fit_gpt_to_disk, gpt_status, repair_gpt
 from .rawio import is_block_device, open_target_stream
@@ -146,11 +146,31 @@ def cmd_devices(args):
               "rerun with --all to list them)")
 
 
-def cmd_models(_args):
-    print("H700 models a knulli card supports:")
-    for slug, label, _cls, logo in H700_DEVICES:
-        print(f"  {slug:12}  {label}  (logo {logo})")
-    print(f"  {SELECT:12}  generic card: onboard device switcher picks the board")
+def cmd_models(args):
+    """List every catalog device grouped by board/chip; --board narrows it.
+
+    rk3566 and rk3568 are one family (CHIP_FAMILIES), so either name lists
+    the same devices.
+    """
+    board = (getattr(args, "board", None) or "").strip().lower()
+    groups = {}  # chip -> [(slug, maker, model)], catalog order preserved
+    for slug, maker, model, chip in DEVICE_CATALOG:
+        if board and chip_family(chip) != chip_family(board):
+            continue
+        groups.setdefault(chip, []).append((slug, maker, model))
+    if not groups:
+        sys.exit(f"no models known for board '{board}'; run knulli-burner models "
+                 "without --board to see every chip")
+    print("Knulli models (board slugs pinned as knulli.device):")
+    for chip, devs in groups.items():
+        label = CHIP_LABELS.get(chip) or chip.upper()
+        print(f"\n{label} [{chip}]")
+        for slug, maker, model in devs:
+            logo = logo_for(slug)
+            suffix = f"  (logo {logo})" if logo else ""
+            print(f"  {slug:20} {maker} {model}{suffix}")
+        if chip == "h700":
+            print(f"  {SELECT:20} generic card: onboard device switcher picks the board")
 
 
 def resolve_image(spec, progress=None):
@@ -870,7 +890,8 @@ def main(argv=None):
     p.add_argument("--device", required=True, help="e.g. /dev/sdb")
     p.set_defaults(func=cmd_unmount)
 
-    p = sub.add_parser("models", help="list supported models")
+    p = sub.add_parser("models", help="list supported models (every board)")
+    p.add_argument("--board", help="only list this board/chip, e.g. h700, a133, rk3566")
     p.set_defaults(func=cmd_models)
 
     p = sub.add_parser("images", help="list knulli release and local images (all boards)")

@@ -33,7 +33,6 @@ DEVICE_CATALOG = [
     ("rg35xx-h", "Anbernic", "RG35XX H", "h700"),
     ("rg35xx-sp", "Anbernic", "RG35XX SP", "h700"),
     ("rg35xx-pro", "Anbernic", "RG35XX Pro", "h700"),
-    ("rg35xx", "Anbernic", "RG35XX (2021)", "h700"),
     ("rg40xx-h", "Anbernic", "RG40XX H", "h700"),
     ("rg40xx-v", "Anbernic", "RG40XX V", "h700"),
     ("rg34xx", "Anbernic", "RG34XX", "h700"),
@@ -89,6 +88,10 @@ DEVICE_CATALOG = [
     ("mangmi-air-x", "Mangmi", "Air X", "sm6115"),
     # Allwinner T618
     ("rg-rotate", "Anbernic", "RG Rotate", "t618"),
+    # Actions Semi ATM7039: the original RG35XX (2022) — NOT an H700 device;
+    # knulli builds it as its own target (board/actions/atm7039/rg35xx). The
+    # later "RG35XX (2024)" is a different, H700-based revision.
+    ("rg35xx", "Anbernic", "RG35XX (2022)", "atm7039"),
 ]
 
 # Chips knulli manages identically: an image built for one works on the other,
@@ -155,6 +158,7 @@ CHIP_LABELS = {
     "rk3326": "Rockchip RK3326",
     "rk3128": "Rockchip RK3128",
     "t527": "T527",
+    "atm7039": "Actions ATM7039",
 }
 
 

@@ -47,8 +47,9 @@ from .elevate import (
     run_flash,
 )
 from .images import DEFAULT_CACHE_DIR, list_release_images, local_images, version_label
-from .models import (DEVICE_CATALOG, H700_DEVICES, SELECT, asset_covers,
-                     architecture)
+from .models import (CHIP_FAMILIES, CHIP_LABELS, DEVICE_CATALOG,
+                     DEVICE_IMAGE_ALIASES, H700_DEVICES, SELECT, asset_covers,
+                     architecture, catalog_chip)
 from .platform import is_linux, is_windows
 from .cli import MIN_CARD_BYTES, human
 from .rawio import is_block_device
@@ -1089,13 +1090,30 @@ QCheckBox::indicator:checked {{ background: {self._ui['accent']}; border-color: 
     def _populate_devices(self):
         self.handset_combo.clear()
         devices = {}
+        catalog_slugs = set()
         for slug, maker, model, _chip in DEVICE_CATALOG:
+            catalog_slugs.add(slug)
+            if maker == "Generic":
+                # Unbranded boards are not offered as handsets; their images
+                # still resolve through the catalog when a matching device or
+                # board image is selected.
+                continue
             devices[slug] = f"{maker} {model}"
         # Devices seen in local/external images but absent from the catalog.
+        # Image tokens are not handsets: multi-device group builds (`trimui`,
+        # `tsp`), board-image tokens (`rk3566`) and known misspellings all
+        # resolve to real catalog devices through asset_covers(), so offering
+        # them as device choices would list image names instead of hardware.
+        group_tokens = {tok for _chip, tok in DEVICE_IMAGE_ALIASES}
         for a in self._assets:
-            dev = a.get("device")
-            if dev and dev not in devices and dev not in ("universal", "all"):
-                devices[dev] = dev.replace("_", " ").replace("-", " ").title()
+            dev = (a.get("device") or "").replace("_", "-").lower()
+            if not dev or dev in ("universal", "all"):
+                continue
+            if dev in catalog_slugs or dev in group_tokens:
+                continue
+            if dev in CHIP_LABELS or dev in CHIP_FAMILIES:
+                continue  # board image token, e.g. knulli-rk3568-rk3566-devel
+            devices[dev] = dev.replace("-", " ").title()
         # The universal H700 image can also be flashed unpinned, letting the
         # card's onboard switcher pick the board.
         devices[SELECT] = "Generic H700 (onboard switcher)"
@@ -1123,8 +1141,14 @@ QCheckBox::indicator:checked {{ background: {self._ui['accent']}; border-color: 
 
     def _populate_versions(self):
         self.version_combo.clear()
-        for a in self._matching_assets(self.handset_combo.currentData()):
+        slug = self.handset_combo.currentData()
+        assets = self._matching_assets(slug)
+        for a in assets:
             self.version_combo.addItem(version_label(a), a)
+        if not assets and slug:
+            # knulli knows this device but publishes no image for it (yet):
+            # keep the selector honest instead of showing an empty list.
+            self.version_combo.addItem("No image available", None)
         self._update_summary()
 
     def _pin_model(self, asset):
@@ -1136,12 +1160,34 @@ QCheckBox::indicator:checked {{ background: {self._ui['accent']}; border-color: 
             return slug
         return SELECT
 
+    def _update_flash_button(self):
+        """Flash needs both a target card and an actual image; devices knulli
+        publishes no image for (the combo shows the placeholder) stay disabled.
+        Mid-flash the worker owns the button state, so this is a no-op then."""
+        if self._flashing:
+            return
+        ready = (self.version_combo.currentData() is not None
+                 and self.device_combo.currentIndex() >= 0)
+        self.flash_button.setEnabled(ready)
+
     def _update_summary(self):
         self._hide_hover_tip()
         asset = self.version_combo.currentData()
         if not asset:
             self._tip_text = ""
-            self.summary_label.setText("Select a device and version")
+            slug = self.handset_combo.currentData()
+            chip = catalog_chip(slug) if slug else None
+            if chip:
+                # A known device without a published image: still tell the
+                # user what the hardware is, with nothing to flash.
+                self.summary_label.setText(
+                    f"Architecture: {architecture(chip)}\n"
+                    "File: N/A\n"
+                    "Release: N/A"
+                )
+            else:
+                self.summary_label.setText("Select a device and version")
+            self._update_flash_button()
             return
         arch = architecture(asset.get("chip"))
         size = human(asset["size"]) if asset.get("size") else "size unknown"
@@ -1169,6 +1215,7 @@ QCheckBox::indicator:checked {{ background: {self._ui['accent']}; border-color: 
         if pin != SELECT:
             self._tip_text += f"\nPinned board model: {pin}"
         self._apply_minimum_size()
+        self._update_flash_button()
 
     def _scan_devices(self):
         found = self._scanner()
@@ -1232,13 +1279,11 @@ QCheckBox::indicator:checked {{ background: {self._ui['accent']}; border-color: 
         if idx < 0:
             self.device_info.setText("no target selected")
             self.unmount_button.setEnabled(False)
-            if not self._flashing:
-                self.flash_button.setEnabled(False)
+            self._update_flash_button()
             return
         d = self.devices[idx]
         self._selected_signature = self._signature(d)
-        if not self._flashing:
-            self.flash_button.setEnabled(True)
+        self._update_flash_button()
         extra = ""
         if d["size"] < MIN_CARD_BYTES:
             extra = "  ⚠ below 16 GB minimum"
@@ -1454,10 +1499,12 @@ QCheckBox::indicator:checked {{ background: {self._ui['accent']}; border-color: 
             except OSError:
                 pass
             self._cancel_file = None
-        self.flash_button.setEnabled(True)
         self.cancel_button.setEnabled(False)
         self.cancel_button.setText("Cancel")
         self.unmount_button.setEnabled(True)
+        # Re-evaluate: the flash stays disabled while no image is selected or
+        # the device offers none.
+        self._update_flash_button()
         if ok:
             self.progress.setValue(self.progress.maximum() or 1)
             self.status_label.setText("Done ✓")

@@ -1,6 +1,20 @@
 """Device catalog and image-coverage rules."""
 
-from burner.models import asset_covers, chip_family
+from burner.models import DEVICE_CATALOG, asset_covers, catalog_chip, chip_family
+
+
+def test_original_rg35xx_is_actions_atm7039_not_h700():
+    """The 2022 RG35XX runs an Actions Semi ATM7039; only the later XX
+    revisions (Plus/H/Pro/SP/2024) are Allwinner H700."""
+    assert catalog_chip("rg35xx") == "atm7039"
+    h700_slugs = {s for s, _m, _mod, chip in DEVICE_CATALOG if chip == "h700"}
+    assert "rg35xx" not in h700_slugs
+    # an atm7039 board image must not leak onto H700 devices and vice versa
+    atm = {"chip": "atm7039", "device": None, "universal": True}
+    assert asset_covers(atm, "rg35xx")
+    assert not asset_covers(atm, "rg35xx-plus")
+    h700 = {"chip": "h700", "device": None, "universal": True}
+    assert not asset_covers(h700, "rg35xx")
 
 
 def test_chip_family_merges_rk3566_and_rk3568():

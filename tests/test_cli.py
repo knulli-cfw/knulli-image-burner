@@ -22,6 +22,33 @@ def test_explicit_subcommands_still_win(monkeypatch):
     assert len(seen) == 1 and seen[0].command == "models"
 
 
+def test_models_lists_every_board(capsys):
+    """`models` shows the whole catalog, not just the H700 boards."""
+    cli.main(["models"])
+    out = capsys.readouterr().out
+    assert "rg35xx-plus" in out          # h700
+    assert "trimui-brick" in out         # a133
+    assert "r36s" in out                 # rk3326
+    assert "rp5" in out                  # qualcomm smgen
+    assert "rg-rotate" in out            # t618
+    assert SELECT in out
+
+
+def test_models_board_filter(capsys):
+    cli.main(["models", "--board", "h700"])
+    out = capsys.readouterr().out
+    assert "rg35xx-plus" in out and SELECT in out
+    assert "trimui-brick" not in out and "r36s" not in out
+
+    # rk3566 and rk3568 are one family: either name lists the same devices
+    cli.main(["models", "--board", "rk3566"])
+    out = capsys.readouterr().out
+    assert "miyoo-flip" in out and "powkiddy-rgb30" in out
+
+    with pytest.raises(SystemExit):
+        cli.main(["models", "--board", "nosuchchip"])
+
+
 def test_ensure_unmounted_auto_unmounts(monkeypatch):
     mounts = [("/dev/disk15s1", "/Volumes/KNULLI")]
 
