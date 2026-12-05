@@ -5,7 +5,7 @@ on:
   pull_request:
   workflow_dispatch:
 
-# Both jobs only read the checkout and upload artifacts; nothing here publishes
+# All jobs only read the checkout and upload artifacts; nothing here publishes
 # a release, so a read-only token is enough.
 permissions:
   contents: read
@@ -44,11 +44,49 @@ jobs:
         if: matrix.os == 'windows-latest'
         run: $env:QT_QPA_PLATFORM="offscreen"; python -m burner.cli gui --selftest
 
-  build:
+  # PyInstaller bundles the build host's system libraries (libglib, libGL, ...)
+  # into the one-file binary, and they carry whatever glibc symbol versions the
+  # host has. The current ubuntu-latest image is newer than most distros ship,
+  # so a binary built directly on it fails elsewhere with "GLIBC_2.43 not
+  # found". Building inside an Ubuntu 22.04 container pins the floor at glibc
+  # 2.35: anything from Ubuntu 22.04 / Debian 12 (2022) onward can run it.
+  build-linux:
+    needs: test
+    runs-on: ubuntu-latest
+    container: ubuntu:22.04
+    steps:
+      - name: Install build prerequisites
+        # git for actions/checkout, binutils (objdump) for PyInstaller's binary
+        # dependency analysis; the rest are the libraries PyInstaller must
+        # collect (and that the offscreen selftest loads) — all from 22.04, so
+        # their glibc symbol requirements stay at or below 2.35.
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            git binutils libegl1 libgl1 libxkbcommon-x11-0 libxkbcommon0 libdbus-1-3 \
+            libglib2.0-0 libfontconfig1 libfreetype6 libxrender1
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e ".[gui]" pyinstaller
+      - name: Build binary
+        run: pyinstaller -y knulli-burner.spec   # bundles knulli-logo.png + icon
+      - name: Smoke test binary
+        run: |
+          ./dist/knulli-burner models
+          ./dist/knulli-burner devices
+          QT_QPA_PLATFORM=offscreen ./dist/knulli-burner gui --selftest
+      - uses: actions/upload-artifact@v4
+        with:
+          name: knulli-burner-linux
+          path: dist/knulli-burner*
+
+  build-other:
     needs: test
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -56,13 +94,6 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install -e ".[gui]" pyinstaller
-      - name: Install Qt system libraries (Linux)
-        if: matrix.os == 'ubuntu-latest'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libegl1 libgl1 libxkbcommon-x11-0 libxkbcommon0 libdbus-1-3 \
-            libglib2.0-0 libfontconfig1 libfreetype6 libxrender1
       - name: Build binary
         run: pyinstaller -y knulli-burner.spec   # bundles knulli-logo.png + icon
       - name: Smoke test binary (Unix)

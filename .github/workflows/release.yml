@@ -45,13 +45,62 @@ jobs:
           fi
           exit $fail
 
-  build:
+  # PyInstaller bundles the build host's system libraries (libglib, libGL, ...)
+  # into the one-file binary, and they carry whatever glibc symbol versions the
+  # host has. The current ubuntu-latest image is newer than most distros ship,
+  # so a binary built directly on it fails elsewhere with "GLIBC_2.43 not
+  # found". Building inside an Ubuntu 22.04 container pins the floor at glibc
+  # 2.35: anything from Ubuntu 22.04 / Debian 12 (2022) onward can run it.
+  build-linux:
+    needs: version-check
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    container: ubuntu:22.04
+    steps:
+      - name: Install build prerequisites
+        # git for actions/checkout, binutils (objdump) for PyInstaller's binary
+        # dependency analysis; the rest are the libraries PyInstaller must
+        # collect (and that the offscreen selftest loads) — all from 22.04, so
+        # their glibc symbol requirements stay at or below 2.35.
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            git binutils libegl1 libgl1 libxkbcommon-x11-0 libxkbcommon0 libdbus-1-3 \
+            libglib2.0-0 libfontconfig1 libfreetype6 libxrender1
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e ".[gui]" pyinstaller
+      - run: pyinstaller -y knulli-burner.spec
+      - name: Smoke test
+        run: |
+          ./dist/knulli-burner models
+          QT_QPA_PLATFORM=offscreen ./dist/knulli-burner gui --selftest
+      - name: Package Linux (tar.gz)
+        run: |
+          VERSION="${GITHUB_REF#refs/tags/}"
+          mkdir package
+          cp dist/knulli-burner knulli-icon.png knulli-burner.desktop package/
+          [ -f LICENSE ] && cp LICENSE package/
+          cp README.md package/ 2>/dev/null || true
+          tar -czf "knulli-burner-${VERSION}-linux.tar.gz" -C package .
+          sha256sum "knulli-burner-${VERSION}-linux.tar.gz" > linux-sha256.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: |
+            knulli-burner-*-linux.tar.gz
+            *-sha256.txt
+
+  build-other:
     needs: version-check
     permissions:
       contents: read
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -59,13 +108,6 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install -e ".[gui]" pyinstaller
-      - name: Install Qt system libraries (Linux)
-        if: matrix.os == 'ubuntu-latest'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libegl1 libgl1 libxkbcommon-x11-0 libxkbcommon0 libdbus-1-3 \
-            libglib2.0-0 libfontconfig1 libfreetype6 libxrender1
       - run: pyinstaller -y knulli-burner.spec
       - name: Smoke test (Unix)
         if: matrix.os != 'windows-latest'
@@ -82,17 +124,6 @@ jobs:
       - name: Verify exe icon (Windows)
         if: matrix.os == 'windows-latest'
         run: python tools/check_exe_icon.py dist/knulli-burner.exe
-      - name: Package Linux (tar.gz)
-        if: matrix.os == 'ubuntu-latest'
-        shell: bash
-        run: |
-          VERSION="${GITHUB_REF#refs/tags/}"
-          mkdir package
-          cp dist/knulli-burner knulli-icon.png knulli-burner.desktop package/
-          [ -f LICENSE ] && cp LICENSE package/
-          cp README.md package/ 2>/dev/null || true
-          tar -czf "knulli-burner-${VERSION}-linux.tar.gz" -C package .
-          sha256sum "knulli-burner-${VERSION}-linux.tar.gz" > linux-sha256.txt
       - name: Build macOS app bundle
         if: matrix.os == 'macos-latest'
         shell: bash
@@ -132,13 +163,12 @@ jobs:
         with:
           name: release-${{ matrix.os }}
           path: |
-            knulli-burner-*-linux.tar.gz
             knulli-burner-*-macos.zip
             knulli-burner-*-windows.zip
             *-sha256.txt
 
   publish:
-    needs: build
+    needs: [build-linux, build-other]
     runs-on: ubuntu-latest
     # softprops/action-gh-release creates the release, so it needs write
     # access to the repo contents; without an explicit grant the default
