@@ -1,5 +1,6 @@
 import hashlib
 import os
+import pathlib
 import tempfile
 
 from burner.images import (
@@ -134,7 +135,10 @@ def test_download_and_checksum():
             fh.write(data)
         dest = os.path.join(tmp, "cache", "src.img.gz")
 
-        path, n = download_image("file://" + src, dest, expected=("sha256", digest))
+        # as_uri(), not "file://" + src: on Windows the latter yields an
+        # invalid URL (the drive letter parses as a host) and urlopen fails.
+        path, n = download_image(pathlib.Path(src).as_uri(), dest,
+                                 expected=("sha256", digest))
         assert n == len(data)
         assert verify_file(path, "sha256", digest)
         assert not os.path.exists(dest + ".part")
@@ -153,7 +157,8 @@ def test_download_resume():
         cut = len(data) // 3
         with open(part, "wb") as fh:
             fh.write(data[:cut])
-        path, n = download_image("file://" + src, dest, expected=("sha256", digest))
+        path, n = download_image(pathlib.Path(src).as_uri(), dest,
+                                 expected=("sha256", digest))
         assert n == len(data)
         assert open(path, "rb").read() == data
 
@@ -165,7 +170,8 @@ def test_download_bad_checksum():
             fh.write(b"not what you expected")
         dest = os.path.join(tmp, "cache", "src.img")
         try:
-            download_image("file://" + src, dest, expected=("sha256", "0" * 64))
+            download_image(pathlib.Path(src).as_uri(), dest,
+                           expected=("sha256", "0" * 64))
         except DownloadError:
             assert not os.path.exists(dest)
             assert not os.path.exists(dest + ".part")
