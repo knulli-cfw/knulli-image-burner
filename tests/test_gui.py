@@ -864,7 +864,17 @@ def test_target_row_right_edge_lines_up_under_refresh():
     app.processEvents()
     win.resize(win.minimumSize())
     app.processEvents()
-    assert win.device_combo.width() == TARGET_COMBO_WIDTH
+    # Both rows span the same content width, so Rescan/Unmount sit flush under
+    # Refresh on every platform. The combos absorb any slack — a wider font can
+    # make the board combo's content hint exceed its minimum and widen the
+    # window beyond the target row's natural width — so assert the alignment
+    # (equal row totals, combo at least its minimum) rather than exact widths.
+    img_row = (win.handset_combo.width() + ROW_SPACING + win.version_combo.width()
+               + ROW_SPACING + win.refresh_images_button.width())
+    dev_row = (win.device_combo.width() + ROW_SPACING + win.refresh_devices_button.width()
+               + ROW_SPACING + win.unmount_button.width())
+    assert img_row == dev_row, (img_row, dev_row)
+    assert win.device_combo.width() >= TARGET_COMBO_WIDTH
     assert win.refresh_devices_button.width() == GHOST_BUTTON_WIDTH
     assert win.unmount_button.width() == UNMOUNT_BUTTON_WIDTH
 

@@ -95,7 +95,11 @@ def test_size_cap_hides_large_external_drives(monkeypatch):
     """External NVMe SSDs report Removable=True on macOS; the default device
     list must hide drives over 256 GB unless show_all is passed."""
     fake = FakeDevices()
-    monkeypatch.setattr(sys, "platform", "darwin")
+    # Force the dispatch through burner.devices' platform predicates, not
+    # sys.platform: is_windows() keys off os.name == "nt", so patching
+    # sys.platform alone would still take the Windows branch on a Windows host.
+    monkeypatch.setattr(devices_module, "is_windows", lambda: False)
+    monkeypatch.setattr(devices_module, "is_macos", lambda: True)
     monkeypatch.setattr("subprocess.run", fake.run)
     paths = [d["path"] for d in list_devices()]
     assert "/dev/disk15" in paths          # SD reader stays
@@ -111,7 +115,11 @@ def test_size_cap_applies_to_linux_devices(monkeypatch):
         {"path": "/dev/sdb", "name": "sdb", "size": 3600000000000, "removable": True},
     ]
     monkeypatch.setattr("burner.devices.list_linux_devices", lambda: fake)
-    monkeypatch.setattr(sys, "platform", "linux")
+    # Same as above: patch the predicates list_devices() dispatches through,
+    # not sys.platform (is_windows() keys off os.name).
+    monkeypatch.setattr(devices_module, "is_windows", lambda: False)
+    monkeypatch.setattr(devices_module, "is_macos", lambda: False)
+    monkeypatch.setattr(devices_module, "is_linux", lambda: True)
     assert [d["path"] for d in list_devices()] == ["/dev/sdh"]
     assert len(list_devices(show_all=True)) == 2
 
