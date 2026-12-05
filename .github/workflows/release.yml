@@ -59,15 +59,18 @@ jobs:
     container: ubuntu:22.04
     steps:
       - name: Install build prerequisites
-        # git for actions/checkout, binutils (objdump) for PyInstaller's binary
-        # dependency analysis; the rest are the libraries PyInstaller must
-        # collect (and that the offscreen selftest loads) — all from 22.04, so
-        # their glibc symbol requirements stay at or below 2.35.
+        # git for actions/checkout, ca-certificates so that git can verify
+        # github.com's TLS certificate (the bare image ships no CA bundle),
+        # binutils (objdump) for PyInstaller's binary dependency analysis; the
+        # rest are the libraries PyInstaller must collect (and that the
+        # offscreen selftest loads) — all from 22.04, so their glibc symbol
+        # requirements stay at or below 2.35.
         run: |
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            git binutils libegl1 libgl1 libxkbcommon-x11-0 libxkbcommon0 libdbus-1-3 \
-            libglib2.0-0 libfontconfig1 libfreetype6 libxrender1
+            git ca-certificates binutils libegl1 libgl1 libxkbcommon-x11-0 \
+            libxkbcommon0 libdbus-1-3 libglib2.0-0 libfontconfig1 libfreetype6 \
+            libxrender1
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
