@@ -999,6 +999,7 @@ QCheckBox::indicator:checked {{ background: {self._ui['accent']}; border-color: 
 
     def _toggle_details(self):
         self._details_open = not self._details_open
+        was_open = self.log.height() > 0 or self._details_open
         self.log.setFixedHeight(LOG_PANEL_HEIGHT if self._details_open else 0)
         self.log.setVisible(self._details_open)
         # When collapsed the gap under the Details line closes completely.
@@ -1008,6 +1009,20 @@ QCheckBox::indicator:checked {{ background: {self._ui['accent']}; border-color: 
         # The floor grows with the log so the window can never be squeezed below
         # what is actually on screen.
         self._apply_minimum_size()
+        if self._details_open:
+            # Expanding may push the window past its old size; Qt keeps a user-
+            # enlarged window at that larger height, so grow to exactly fit.
+            floor = self.minimumSize()
+            self.resize(max(self.width(), floor.width()),
+                        max(self.height(), floor.height()))
+        elif was_open:
+            # Collapsing only lowers the floor — shrink back down to it, or the
+            # window keeps the enlarged height as dead space under Details.
+            # Only when it was open: a window the user deliberately made taller
+            # than the floor must not snap back on an unrelated toggle.
+            floor = self.minimumSize()
+            if self.height() > floor.height():
+                self.resize(self.width(), floor.height())
 
     def open_details(self):
         if not self._details_open:

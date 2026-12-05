@@ -757,6 +757,32 @@ def test_window_bottom_hugs_the_details_row():
     assert gap <= 12, f"dead space below Details: {gap} px"
 
 
+def test_closing_details_shrinks_the_window_back():
+    """Expanding the log grows the window; collapsing it must shrink the
+    window back to the floor instead of leaving dead space under Details."""
+    app = get_app()
+    win = MainWindow(cache_dir="/nonexistent-cache", local_dirs=(), devices=[],
+                     auto_poll=False)
+    win.show()
+    app.processEvents()
+    collapsed_h = win.height()
+
+    win.open_details()          # expand: window grows to fit the log panel
+    app.processEvents()
+    assert win._details_open
+    assert win.height() > collapsed_h, "expanding did not grow the window"
+    expanded_h = win.height()
+
+    win._toggle_details()       # collapse: back to the original height
+    app.processEvents()
+    assert not win._details_open
+    assert win.height() <= collapsed_h + 2, (
+        f"window stayed enlarged after closing details: {win.height()} > {collapsed_h}")
+    bottom = win.details_toggle.geometry().bottom()
+    assert win.height() - bottom - 1 <= 12, "dead space below Details after collapse"
+    assert expanded_h > collapsed_h
+
+
 def test_top_margin_matches_bottom_margin():
     """The badge rim sits as close to the top edge as the Details line sits
     to the bottom edge — the window is vertically symmetric."""
