@@ -828,8 +828,13 @@ def cmd_flash(args):
                   end="", flush=True)
 
     if args.verify:
-        time.sleep(1.0)  # let the reader settle after fsync before read-back
         try:
+            # Inside the try so a cancel that lands here (the GUI emits its
+            # "verifying" phase from the line below, i.e. before this settle)
+            # is handled gracefully instead of killing the child with an
+            # uncaught KeyboardInterrupt — which would surface as exit -2 and
+            # skip the model pin even though the write itself is complete.
+            time.sleep(1.0)  # let the reader settle after fsync before read-back
             print("Verifying read-back ...", flush=True)
             with open_target(write_target) as dst:
                 failures = verify(dst, records, progress=verify_cb, should_cancel=cancel)

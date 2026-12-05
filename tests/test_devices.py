@@ -465,6 +465,33 @@ def test_windows_scripts_are_valid_powershell():
     real parser and, on Windows, the real command."""
     if not shutil.which("powershell"):
         pytest.skip("PowerShell is not available")
+    if sys.platform != "win32":
+        # PowerShell 7 on macOS/Linux has no Get-CimInstance/Get-Disk (the
+        # Storage and CIM cmdlets are Windows-only), so executing the script
+        # there fails for reasons unrelated to its syntax. Parse it instead —
+        # that still catches the syntax errors this test exists for.
+        import tempfile
+
+        with tempfile.NamedTemporaryFile(
+            "w", suffix=".ps1", delete=False, encoding="utf-8"
+        ) as fh:
+            fh.write(GET_DISK_SCRIPT)
+            script_path = fh.name
+        try:
+            parse = (
+                "$t = $null; $e = $null\n"
+                "[System.Management.Automation.Language.Parser]::ParseFile("
+                f"'{script_path}', [ref]$t, [ref]$e) | Out-Null\n"
+                "if ($e -and $e.Count) { $e | ForEach-Object { $_.Message }; exit 1 }"
+            )
+            proc = subprocess.run(
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", parse],
+                capture_output=True, text=True,
+            )
+        finally:
+            os.unlink(script_path)
+        assert proc.returncode == 0, proc.stderr or proc.stdout
+        return
     proc = subprocess.run(
         ["powershell", "-NoProfile", "-NonInteractive", "-Command", GET_DISK_SCRIPT],
         capture_output=True, text=True,
