@@ -2,14 +2,62 @@
 name = "knulli-image-burner"
 version = "0.1.0"
 description = "KNULLI SD card burner: flash the universal H700 image and pin the board model"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 # certifi: the CA bundle for HTTPS in frozen builds, where the platform's
 # OpenSSL has no certificate paths (see burner.images.ssl_context).
 dependencies = ["certifi"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
 
 [project.scripts]
 knulli-burner = "burner.cli:main"
 
 [project.optional-dependencies]
 gui = ["PySide6>=6.5"]
-dev = ["pytest"]
+
+# uv project management (the 2026 successor to rye): `uv sync` installs the
+# project plus this dev group, `uv lock` writes uv.lock. Test, lint, type-check
+# and build tooling lives here rather than in optional-dependencies so it is
+# never published or installed by `pip install knulli-image-burner`.
+[dependency-groups]
+dev = [
+  "pyinstaller>=6.11",
+  "pytest>=8.1",
+  "ruff>=0.17",
+  "ty>=1.0",
+]
+
+[tool.ruff]
+# Rust-based linter + formatter (2026 default).
+#
+# `select` is deliberately the safe core set (E4/E7/E9/F + import sorting):
+# this is a mature hardware codebase and the broader 0.17 defaults report
+# hundreds of style findings. Narrow first, then widen the select as code is
+# cleaned. `ruff format` is intentionally not enforced here yet — reformatting
+# 29 files would bury real changes.
+target-version = "py311"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I"]
+
+[tool.ruff.lint.per-file-ignores]
+# `app = QApplication(...)` in GUI tests is an intentional keep-alive: the
+# reference must live for the widget under test. Ruff sees it as unused.
+"tests/test_gui.py" = ["F841"]
+
+[tool.ty]
+# Adopting ty on an existing codebase: record the current diagnostics in a
+# baseline so `ty check` fails on NEW errors while the pre-existing ones
+# (mostly PySide6/Qt enum and cross-platform ctypes noise) are tracked for
+# later cleanup. Regenerate with `uv run ty check --update-baseline`.
+baseline = "ty-baseline.json"
+
+[tool.ty.environment]
+# ty reads project.requires-python by default; pin the minimum here.
+python-version = "3.11"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/burner"]

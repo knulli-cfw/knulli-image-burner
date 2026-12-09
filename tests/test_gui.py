@@ -4,6 +4,8 @@ import sys
 import tempfile
 import time
 
+from burner.devices import mounted_devices_for
+from burner.elevate import elevation_command, needs_elevation
 from burner.gui import (
     HOVER_DELAY_MS,
     MIN_WINDOW_HEIGHT,
@@ -15,8 +17,6 @@ from burner.gui import (
     PasswordDialog,
     build_command,
 )
-from burner.elevate import elevation_command, needs_elevation
-from burner.devices import mounted_devices_for
 from burner.models import SELECT
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -256,7 +256,6 @@ def test_password_dialog_has_widgets():
 
 def test_worker_flashes_file_target():
     """Full worker path against a plain file target (no elevation needed)."""
-    import hashlib
     import os
     import tempfile
 
@@ -847,9 +846,14 @@ def test_logo_badge_is_shown_and_can_be_disabled():
 def test_target_row_right_edge_lines_up_under_refresh():
     """The target row must end exactly where the board/image row does, so
     Rescan/Unmount sit flush under Refresh."""
-    from burner.gui import (BOARD_COMBO_WIDTH, GHOST_BUTTON_WIDTH,
-                            IMAGE_COMBO_WIDTH, ROW_SPACING,
-                            TARGET_COMBO_WIDTH, UNMOUNT_BUTTON_WIDTH)
+    from burner.gui import (
+        BOARD_COMBO_WIDTH,
+        GHOST_BUTTON_WIDTH,
+        IMAGE_COMBO_WIDTH,
+        ROW_SPACING,
+        TARGET_COMBO_WIDTH,
+        UNMOUNT_BUTTON_WIDTH,
+    )
 
     app = get_app()
     win = MainWindow(cache_dir="/nonexistent-cache", local_dirs=(), devices=[],

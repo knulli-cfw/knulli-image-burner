@@ -24,7 +24,7 @@ if sys.platform != "win32":
     raise SystemExit("this tool only checks Windows executables")
 
 import ctypes
-from ctypes import wintypes, WINFUNCTYPE
+from ctypes import WINFUNCTYPE, wintypes
 
 shell32 = ctypes.windll.shell32
 user32 = ctypes.windll.user32
@@ -88,7 +88,6 @@ def main() -> int:
 
     if args.save_dir:
         import os
-        from PIL import Image  # dev-only dependency, same as tools/make_icons.py
 
         os.makedirs(args.save_dir, exist_ok=True)
         for i in range(count):
