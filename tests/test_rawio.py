@@ -11,6 +11,8 @@ import os
 import struct
 import tempfile
 
+from fixture_fat import make_knulli_fat, seed_knulli_boot_files
+
 from burner.bootpatch import patch_boot_partition, show_boot_partition_state
 from burner.rawio import (
     FSCTL_DISMOUNT_VOLUME,
@@ -26,7 +28,6 @@ from burner.rawio import (
     probe_write_denied,
 )
 from burner.writer import flash, verify
-from fixture_fat import make_knulli_fat, seed_knulli_boot_files
 
 
 def test_fsctl_codes_are_the_real_control_codes():

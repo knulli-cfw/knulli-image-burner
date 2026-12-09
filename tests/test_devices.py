@@ -1,7 +1,6 @@
 import json
 import os
 import plistlib
-import re
 import shutil
 import subprocess
 import sys
@@ -17,10 +16,8 @@ from burner.devices import (
     list_windows_devices,
     mounted_devices_for,
     release_windows_volumes,
-    unmount_device,
     unmount_windows_device,
 )
-
 
 PLIST = {
     "AllDisksAndPartitions": [

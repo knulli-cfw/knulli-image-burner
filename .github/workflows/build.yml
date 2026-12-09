@@ -18,10 +18,10 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - run: pip install -e ".[gui,dev]"
+      - uses: astral-sh/setup-uv@v5
+      # uv sync installs the project plus the dev group (pytest, ruff, ty,
+      # pyinstaller) and the gui extra; Python 3.14 per .python-version.
+      - run: uv sync --extra gui
       - name: Install Qt system libraries (Linux)
         if: matrix.os == 'ubuntu-latest'
         run: |
@@ -29,20 +29,24 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             libegl1 libgl1 libxkbcommon-x11-0 libxkbcommon0 libdbus-1-3 \
             libglib2.0-0 libfontconfig1 libfreetype6 libxrender1
+      - name: Lint (ruff)
+        run: uv run ruff check src tests tools
+      - name: Type check (ty)
+        run: uv run ty check
       - name: Unit tests (Unix)
         if: matrix.os != 'windows-latest'
-        run: QT_QPA_PLATFORM=offscreen pytest tests/
+        run: QT_QPA_PLATFORM=offscreen uv run pytest tests/
         shell: bash
       - name: Unit tests (Windows)
         if: matrix.os == 'windows-latest'
-        run: $env:QT_QPA_PLATFORM="offscreen"; pytest tests/
+        run: $env:QT_QPA_PLATFORM="offscreen"; uv run pytest tests/
       - name: GUI build check (Unix)
         if: matrix.os != 'windows-latest'
-        run: QT_QPA_PLATFORM=offscreen python -m burner.cli gui --selftest
+        run: QT_QPA_PLATFORM=offscreen uv run python -m burner.cli gui --selftest
         shell: bash
       - name: GUI build check (Windows)
         if: matrix.os == 'windows-latest'
-        run: $env:QT_QPA_PLATFORM="offscreen"; python -m burner.cli gui --selftest
+        run: $env:QT_QPA_PLATFORM="offscreen"; uv run python -m burner.cli gui --selftest
 
   # PyInstaller bundles the build host's system libraries (libglib, libGL,
   # libstdc++, ...) into the one-file binary, and they carry whatever glibc

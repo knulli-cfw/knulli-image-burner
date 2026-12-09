@@ -133,7 +133,8 @@ def main(argv=None):
     # The geometry IOCTL is not implemented by every USB reader, so the size
     # SectorStream needs is taken from Get-Disk.
     size = device_size(args.device)
-    open_card = lambda: open_target_stream(args.device, "rb", size=size)
+    def open_card():
+        return open_target_stream(args.device, "rb", size=size)
 
     with open_card() as card:
         try:

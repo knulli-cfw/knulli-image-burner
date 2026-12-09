@@ -16,10 +16,10 @@ import sys
 import tempfile
 import time
 
-from PySide6.QtCore import QRectF, QSize, QEvent, QPoint, QThread, Signal, QTimer, Qt
-from PySide6.QtGui import (QColor, QIcon, QImage, QPainter, QPainterPath, QPalette,
-                           QPen, QPixmap)
+from PySide6.QtCore import QEvent, QPoint, QRectF, QSize, Qt, QThread, QTimer, Signal
+from PySide6.QtGui import QColor, QIcon, QImage, QPainter, QPainterPath, QPalette, QPen, QPixmap
 from PySide6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -27,7 +27,6 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QMainWindow,
-    QApplication,
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
@@ -36,7 +35,7 @@ from PySide6.QtWidgets import (
 )
 
 from . import __version__
-
+from .cli import MIN_CARD_BYTES, human
 from .devices import MAX_DEFAULT_SIZE, device_label, list_devices, mounted_devices_for
 from .elevate import (
     elevated_popen,
@@ -47,11 +46,18 @@ from .elevate import (
     run_flash,
 )
 from .images import DEFAULT_CACHE_DIR, list_release_images, local_images, version_label
-from .models import (CHIP_FAMILIES, CHIP_LABELS, DEVICE_CATALOG,
-                     DEVICE_IMAGE_ALIASES, H700_DEVICES, SELECT, asset_covers,
-                     architecture, catalog_chip)
+from .models import (
+    CHIP_FAMILIES,
+    CHIP_LABELS,
+    DEVICE_CATALOG,
+    DEVICE_IMAGE_ALIASES,
+    H700_DEVICES,
+    SELECT,
+    architecture,
+    asset_covers,
+    catalog_chip,
+)
 from .platform import is_linux, is_windows
-from .cli import MIN_CARD_BYTES, human
 from .rawio import is_block_device
 
 
@@ -748,7 +754,7 @@ class MainWindow(QMainWindow):
         self.details_toggle = QPushButton("Details ▸")
         self.details_toggle.setFlat(True)
         self.details_toggle.setStyleSheet(
-            f"padding: 4px 0; border: none; background: transparent; font-size: 12px;")
+            "padding: 4px 0; border: none; background: transparent; font-size: 12px;")
         self.details_hint = QLabel("")
         self.details_hint.setStyleSheet(self._hint_style())
         details_row = QHBoxLayout()
@@ -1571,7 +1577,6 @@ def main(argv=None):
                         help="run a small end-to-end flash+verify in WORKDIR")
     args = parser.parse_args(argv)
 
-    from PySide6.QtWidgets import QApplication
 
     app = QApplication(["knulli-burner"])
     theme = apply_theme(app, args.theme)

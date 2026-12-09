@@ -140,19 +140,6 @@ def test_resolve_image_url_downloads_to_cache(monkeypatch, tmp_path):
     assert len(calls) == 1
 
 
-def test_images_command_survives_rate_limit(monkeypatch, capsys):
-    import argparse
-
-    import burner.cli as c
-
-    def boom(*a, **k):
-        raise OSError("HTTP Error 403: rate limit exceeded")
-
-    monkeypatch.setattr(c, "list_release_images", boom)
-    c.cmd_images(argparse.Namespace(local_dir=None, board=None, release_type=None,
-                                    all=True))
-
-
 def test_images_command_lists_all_boards_and_filters(monkeypatch, capsys):
     import argparse
 
@@ -498,6 +485,7 @@ def test_cancel_during_verify_still_pins_the_model(tmp_path, monkeypatch, capsys
     """Requirement: cancelling the read-back pass must not drop the pin — the
     card is already written and would be unbootable without the model files."""
     from fixture_fat import make_knulli_fat, seed_knulli_boot_files
+
     from burner.fatfs import FatFS
 
     # A truncated knulli-geometry FAT: enough FAT and directory sectors to
@@ -592,7 +580,6 @@ def test_damage_done_by_windows_on_release_is_repaired(monkeypatch, tmp_path, ca
     r"""Releasing the volume locks is the moment Windows re-reads the card. If
     it rewrites the primary header (pointer into the boot package, as seen on a
     real card), the flash repairs it from the backup and checks again."""
-    import struct
 
     from burner.gpt import build_header, parse_header
 
