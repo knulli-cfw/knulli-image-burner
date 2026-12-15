@@ -18,7 +18,6 @@ import pytest
 
 from burner import elevate
 
-
 CMD = [sys.executable, "-m", "burner.cli", "flash", "--image", "x.img",
        "--target", "\\\\.\\PhysicalDrive4"]
 

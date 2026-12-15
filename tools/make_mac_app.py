@@ -143,7 +143,7 @@ def main() -> None:
     macos_dir.mkdir(parents=True)
     resources.mkdir(parents=True)
 
-    binary = build_windowed_binary(macos_dir)
+    _binary = build_windowed_binary(macos_dir)
     shutil.copy2(ROOT / "knulli-icon.icns", resources / "knulli-icon.icns")
     with open(contents / "Info.plist", "wb") as fh:
         plistlib.dump(info_plist(ver), fh)

@@ -263,7 +263,6 @@ class FatFS:
             raise FatError("empty path")
         # Walk to parent, creating directories as needed.
         parent_cluster = self.root_cluster
-        parent_entry = None
         for part in parts[:-1]:
             entry = None
             for e in self.dir_entries(parent_cluster):

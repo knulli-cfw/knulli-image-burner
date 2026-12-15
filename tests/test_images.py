@@ -8,7 +8,6 @@ from burner.images import (
     classify_asset,
     download_image,
     local_images,
-    sidecar_checksum,
     verify_file,
 )
 

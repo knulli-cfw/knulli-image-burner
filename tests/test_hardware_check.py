@@ -11,7 +11,6 @@ import pathlib
 import sys
 
 import pytest
-
 from fixture_fat import make_knulli_fat, seed_knulli_boot_files
 
 
@@ -168,7 +167,6 @@ def test_a_gpt_windows_rewrote_fails_the_check(flashed, capsys):
 def test_an_unfitted_backup_gpt_fails_the_check(flashed, capsys):
     """A byte-exact flash that was not fitted leaves the backup in the middle of
     the card - the state Windows goes on to "repair"."""
-    import shutil
 
     card, image = flashed
     with open(card, "r+b") as fh:

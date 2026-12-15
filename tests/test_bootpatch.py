@@ -2,12 +2,13 @@ import os
 import struct
 import tempfile
 
+from fixture_fat import fsck_ok, make_knulli_fat, seed_knulli_boot_files
+
 from burner.bootpatch import (
     patch_boot_partition,
     show_boot_partition_state,
     verify_boot_partition,
 )
-from fixture_fat import fsck_ok, make_knulli_fat, seed_knulli_boot_files
 
 
 def test_patch_updates_existing_pin_files():
@@ -44,7 +45,6 @@ def test_patch_creates_missing_pin_files():
 
 def test_select_is_no_op_via_cli_validation():
     from burner.cli import main
-    import sys
 
     # 'select' never reaches patch_boot_partition (the CLI skips it), but
     # confirm an unknown slug is rejected.

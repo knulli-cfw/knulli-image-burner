@@ -154,7 +154,6 @@ CHIP_LABELS = {
     "a133": "Allwinner A133",
     "rk3566": "Rockchip RK3566",
     "rk3568": "Rockchip RK3568",
-    "rk3566": "Rockchip RK3566",
     "rk3326": "Rockchip RK3326",
     "rk3128": "Rockchip RK3128",
     "t527": "T527",

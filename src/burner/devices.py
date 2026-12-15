@@ -13,7 +13,6 @@ import subprocess
 from .platform import is_linux, is_macos, is_windows
 from .rawio import (
     disk_geometry,
-    is_block_device,
     lock_and_dismount,
     lock_volume,
     probe_write_denied,
@@ -369,7 +368,6 @@ def unmount_device(device):
 def list_linux_devices():
     """Candidate block devices: removable or MMC cards, not the system."""
     devices = []
-    mounts = mounted_paths()
     for path in sorted(glob.glob("/sys/block/*/dev")):
         name = os.path.basename(os.path.dirname(path))
         if name.startswith(_BLOCK_EXCLUDE_PREFIXES):

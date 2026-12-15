@@ -2,19 +2,20 @@ import os
 import struct
 import tempfile
 
-from burner.fatfs import FatFS
 from fixture_fat import (
     DATA_CLUSTERS,
+    EXTLINUX_CONF,
     FAT_SECTORS,
     RESERVED,
-    EXTLINUX_CONF,
     fsck_ok,
-    lfn_checksum,
     knulli_lfn_entries,
+    lfn_checksum,
     make_knulli_fat,
     seed_knulli_boot_files,
     short_entry,
 )
+
+from burner.fatfs import FatFS
 
 ROOT_SECTOR = RESERVED + 2 * FAT_SECTORS  # cluster 2
 

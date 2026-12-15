@@ -37,8 +37,10 @@ from .elevate import (
     iter_child_output,
     needs_elevation,
 )
+from .gpt import GptError, fit_gpt_to_disk, gpt_status, repair_gpt
 from .images import (
     DEFAULT_CACHE_DIR,
+    check_stream,
     classify_asset,
     download_image,
     list_release_images,
@@ -47,11 +49,9 @@ from .images import (
     release_type,
     sidecar_checksum,
     ssl_context,
-    check_stream,
 )
 from .models import CHIP_LABELS, DEVICE_CATALOG, H700_DEVICES, SELECT, chip_family, logo_for
 from .platform import is_macos, is_windows
-from .gpt import GptError, fit_gpt_to_disk, gpt_status, repair_gpt
 from .rawio import is_block_device, open_target_stream
 from .writer import flash, repair, verify
 
@@ -659,7 +659,8 @@ def cmd_flash(args):
     # Resolve the image *before* asking for elevation or dismounting anything:
     # a missing or misspelled image should not cost the user a UAC prompt and a
     # dismounted card.
-    cancel = lambda: cancel_requested(args.cancel_file)
+    def cancel():
+        return cancel_requested(args.cancel_file)
 
     def download_progress(done, total):
         if cancel():

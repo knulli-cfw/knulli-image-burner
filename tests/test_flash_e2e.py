@@ -3,11 +3,11 @@ import os
 import tempfile
 
 import pytest
+from fixture_fat import fsck_ok
 
 from burner.bootpatch import patch_boot_partition, show_boot_partition_state
 from burner.gpt import find_boot_fat
 from burner.writer import flash, verify
-from fixture_fat import fsck_ok
 
 # A real, decompressed knulli H700 image is the ideal end-to-end fixture.
 # Set KNULLI_TEST_IMAGE to a .img (already gunzipped); otherwise the known
@@ -57,7 +57,8 @@ def test_verify_detects_and_repairs_corruption():
     """Simulates an SD reader glitch: corrupt one byte in the written target,
     verify must flag the exact chunk, and repair must rewrite it and pass."""
     import os
-    from burner.writer import flash, verify, repair
+
+    from burner.writer import flash, repair, verify
 
     with tempfile.TemporaryDirectory() as tmp:
         img = os.path.join(tmp, "test.img")
