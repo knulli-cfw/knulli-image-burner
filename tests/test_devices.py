@@ -10,6 +10,7 @@ import pytest
 
 from burner import devices as devices_module
 from burner.devices import (
+    GET_DISK_MOUNTS_SCRIPT,
     GET_DISK_SCRIPT,
     device_size,
     list_devices,
@@ -218,6 +219,9 @@ class FakePS:
                 r.stdout = str(rows[0]["Size"]) if rows else "0"
             else:
                 r.stdout = json.dumps(rows[0]) if rows else "null"
+        elif "Disks" in script and "Partitions" in script:
+            # the combined GUI poll script: disks + mounted partitions in one pass
+            r.stdout = json.dumps({"Disks": self.rows, "Partitions": self.partitions})
         elif "Get-Partition" in script:
             r.stdout = json.dumps(self.partitions)
         elif "Get-Disk" in script:
@@ -345,6 +349,37 @@ def test_windows_mounts_are_scoped_to_one_disk(monkeypatch):
     assert "DiskNumber 4" in fake.scripts[0]  # never a wildcard over all disks
 
 
+def test_windows_devices_with_mounts_single_pass(monkeypatch):
+    """The GUI poll answers disks and their mounted partitions in ONE
+    PowerShell pass: the 3 s scan never spawns more than one child process,
+    and selecting a target costs no mounted-volume query of its own. The
+    partition rows are read-only and joined by DiskNumber — partitions of
+    disks that are not candidates are ignored."""
+    fake = FakePS(partitions=[
+        {"DiskNumber": 4, "DriveLetter": "Z"},
+        {"DiskNumber": 5, "DriveLetter": "W"},
+        {"DiskNumber": 9, "DriveLetter": "Q"},   # not a candidate disk
+    ])
+    monkeypatch.setattr("subprocess.run", fake.run)
+    pretend_windows(monkeypatch)
+    devices = list_windows_devices(with_mounts=True)
+    assert len(fake.scripts) == 1               # one powershell start, period
+    script = fake.scripts[0]
+    assert "Get-Disk" in script and "Get-Partition" in script
+    by_path = {d["path"]: d for d in devices}
+    dev4, dev5 = "\\\\.\\PhysicalDrive4", "\\\\.\\PhysicalDrive5"
+    assert by_path[dev4]["mounts"] == [(dev4, "Z:")]
+    assert by_path[dev5]["mounts"] == [(dev5, "W:")]
+    assert by_path["\\\\.\\PhysicalDrive6"]["mounts"] == []  # unmounted card
+    assert "PhysicalDrive9" not in by_path
+    # the default (CLI) shape is unchanged: plain Get-Disk, no mounts key
+    fake2 = FakePS(partitions=[{"DiskNumber": 4, "DriveLetter": "Z"}])
+    monkeypatch.setattr("subprocess.run", fake2.run)
+    plain = list_windows_devices()
+    assert all("mounts" not in d for d in plain)
+    assert "Get-Partition" not in fake2.scripts[0]
+
+
 GUID_Z = "\\\\?\\Volume{11111111-2222-3333-4444-555555555555}"
 GUID_X = "\\\\?\\Volume{aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}"
 
@@ -465,6 +500,7 @@ def test_windows_scripts_are_valid_powershell():
     real parser and, on Windows, the real command."""
     if not shutil.which("powershell"):
         pytest.skip("PowerShell is not available")
+    scripts = (GET_DISK_SCRIPT, GET_DISK_MOUNTS_SCRIPT)
     if sys.platform != "win32":
         # PowerShell 7 on macOS/Linux has no Get-CimInstance/Get-Disk (the
         # Storage and CIM cmdlets are Windows-only), so executing the script
@@ -472,30 +508,32 @@ def test_windows_scripts_are_valid_powershell():
         # that still catches the syntax errors this test exists for.
         import tempfile
 
-        with tempfile.NamedTemporaryFile(
-            "w", suffix=".ps1", delete=False, encoding="utf-8"
-        ) as fh:
-            fh.write(GET_DISK_SCRIPT)
-            script_path = fh.name
-        try:
-            parse = (
-                "$t = $null; $e = $null\n"
-                "[System.Management.Automation.Language.Parser]::ParseFile("
-                f"'{script_path}', [ref]$t, [ref]$e) | Out-Null\n"
-                "if ($e -and $e.Count) { $e | ForEach-Object { $_.Message }; exit 1 }"
-            )
-            proc = subprocess.run(
-                ["powershell", "-NoProfile", "-NonInteractive", "-Command", parse],
-                capture_output=True, text=True,
-            )
-        finally:
-            os.unlink(script_path)
-        assert proc.returncode == 0, proc.stderr or proc.stdout
+        for script in scripts:
+            with tempfile.NamedTemporaryFile(
+                "w", suffix=".ps1", delete=False, encoding="utf-8"
+            ) as fh:
+                fh.write(script)
+                script_path = fh.name
+            try:
+                parse = (
+                    "$t = $null; $e = $null\n"
+                    "[System.Management.Automation.Language.Parser]::ParseFile("
+                    f"'{script_path}', [ref]$t, [ref]$e) | Out-Null\n"
+                    "if ($e -and $e.Count) { $e | ForEach-Object { $_.Message }; exit 1 }"
+                )
+                proc = subprocess.run(
+                    ["powershell", "-NoProfile", "-NonInteractive", "-Command", parse],
+                    capture_output=True, text=True,
+                )
+            finally:
+                os.unlink(script_path)
+            assert proc.returncode == 0, proc.stderr or proc.stdout
         return
-    proc = subprocess.run(
-        ["powershell", "-NoProfile", "-NonInteractive", "-Command", GET_DISK_SCRIPT],
-        capture_output=True, text=True,
-    )
-    assert proc.returncode == 0, proc.stderr
-    assert "not recognized" not in proc.stderr
+    for script in scripts:
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+            capture_output=True, text=True,
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert "not recognized" not in proc.stderr
 

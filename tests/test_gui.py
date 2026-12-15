@@ -356,6 +356,41 @@ def flashable_window(tmp_path, **kwargs):
     return win
 
 
+def settle_scans(win, timeout=10.0):
+    """Block until no background device scan is in flight and every result
+    emitted so far has been applied.
+
+    The scan thread is real and its result lands through the Qt event loop,
+    so tests that trigger _request_scan()/the Rescan button must drain it
+    instead of asserting immediately."""
+    app = get_app()
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        worker = win._scan_worker
+        if worker is not None and worker.isRunning():
+            worker.wait(int(max(0, (deadline - time.monotonic()) * 1000)))
+        app.processEvents()
+        worker = win._scan_worker
+        if worker is None or not worker.isRunning():
+            app.processEvents()   # drain anything the handler re-queued
+            worker = win._scan_worker
+            if worker is None or not worker.isRunning():
+                return
+    raise AssertionError("background device scan did not settle")
+
+
+def wait_for(predicate, timeout=5.0):
+    """Poll `predicate` until true. A QThread is "running" as soon as
+    start() returns, but entering run() takes a beat — assertions about
+    what the worker did must wait for it, not assume it."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.005)
+    return bool(predicate())
+
+
 def test_poll_detects_swap_same_path(tmp_path):
     app = get_app()
     state = {"devices": [
@@ -459,6 +494,220 @@ def test_poll_aborts_mid_flash_on_removal():
     assert "mid-flash" in win.log.toPlainText()
 
 
+def test_background_scan_does_not_block_the_gui_thread():
+    """The 3 s poll must not run the enumeration on the event loop: a slow
+    scan (a powershell.exe start on Windows, N diskutil calls on macOS) used
+    to freeze every click until it returned. _request_scan hands the work to
+    a worker thread and returns immediately; the result is applied on the
+    GUI thread once the scan lands."""
+    import threading
+
+    app = get_app()
+    card = {"path": "/dev/sdh", "name": "sdh", "size": 32 * 1024**3, "removable": True}
+    state = {"devices": [], "hold": False}
+    release = threading.Event()
+    scanned_on = []
+
+    def scanner():
+        scanned_on.append(threading.get_ident())
+        if state["hold"]:
+            release.wait(5)
+        return list(state["devices"])
+
+    win = MainWindow(cache_dir="/nonexistent-cache", local_dirs=(),
+                     device_scanner=scanner, auto_poll=False, devices=[])
+    state["devices"] = [card]
+    state["hold"] = True
+    win._request_scan("poll")
+    # the scan is in flight and the event-loop thread returned immediately...
+    assert win._scan_worker is not None and win._scan_worker.isRunning()
+    # ...the worker entered the enumeration on its own thread...
+    assert wait_for(lambda: len(scanned_on) == 2)
+    assert scanned_on[-1] != threading.get_ident()
+    release.set()
+    settle_scans(win)
+    # ...and the result lands on the GUI thread afterwards.
+    assert win.device_combo.count() == 1
+    assert win.devices[0]["path"] == "/dev/sdh"
+    win.close()
+
+
+def test_poll_ticks_never_pile_up():
+    """While a scan is in flight, further poll ticks are dropped instead of
+    spawning another enumeration child — powershell.exe starts are exactly
+    the expensive thing this avoids. A dropped tick must also not re-run
+    after the current scan lands (the next tick comes in 3 s anyway)."""
+    import threading
+
+    app = get_app()
+    card = {"path": "/dev/sdh", "name": "sdh", "size": 32 * 1024**3, "removable": True}
+    state = {"hold": False}
+    calls = []
+    release = threading.Event()
+
+    def scanner():
+        calls.append(threading.get_ident())
+        if state["hold"]:
+            release.wait(5)
+        return [card]
+
+    win = MainWindow(cache_dir="/nonexistent-cache", local_dirs=(),
+                     device_scanner=scanner, auto_poll=False, devices=[])
+    assert len(calls) == 1                    # the constructor scanned once
+    state["hold"] = True
+    win._request_scan("poll")
+    assert wait_for(lambda: len(calls) == 2)  # worker entered the scanner
+    win._request_scan("poll")                 # ticks while the scan is in flight
+    win._request_scan("poll")
+    release.set()
+    settle_scans(win)
+    assert len(calls) == 2                    # dropped, not piled up or re-run
+    assert win.device_combo.count() == 1
+    win.close()
+
+
+def test_rescan_during_an_in_flight_scan_is_not_dropped():
+    """A Rescan click while the poll scan runs is remembered and re-run as
+    soon as the current scan lands — an explicit request is never silently
+    dropped."""
+    import threading
+
+    app = get_app()
+    card1 = {"path": "/dev/sdh", "name": "sdh", "size": 32 * 1024**3, "removable": True}
+    card2 = {"path": "/dev/sdi", "name": "sdi", "size": 64 * 1024**3, "removable": True}
+    state = {"devices": [card1], "hold": False}
+    calls = []
+    release = threading.Event()
+
+    def scanner():
+        calls.append(threading.get_ident())
+        if state["hold"]:
+            release.wait(5)
+        return list(state["devices"])
+
+    win = MainWindow(cache_dir="/nonexistent-cache", local_dirs=(),
+                     device_scanner=scanner, auto_poll=False, devices=[])
+    # __init__ scanned once synchronously: card1 is listed
+    assert win.device_combo.count() == 1
+    state["devices"] = [card1, card2]
+    state["hold"] = True
+    win._request_scan("poll")        # in flight, held on release
+    win._request_scan("refresh")    # user clicks Rescan -> pending
+    assert win._scan_pending == "refresh"
+    release.set()
+    settle_scans(win)
+    # the pending refresh re-ran once the poll scan landed
+    assert len(calls) == 3          # __init__ + poll + pending refresh
+    assert win.device_combo.count() == 2
+    win.close()
+
+
+def test_selecting_a_target_uses_the_scan_mount_cache(monkeypatch):
+    """The unmount button state comes from the last background scan: selecting
+    a target card must not spawn a mounted-volume query of its own (a second
+    PowerShell start on Windows was half of the reported selection lag)."""
+    from burner import gui
+
+    app = get_app()
+    card = {"path": "/dev/sdh", "name": "sdh", "size": 32 * 1024**3, "removable": True}
+    mount_calls = []
+
+    def mounts_for(path):
+        mount_calls.append(path)
+        return [(path + "1", "/mnt/card")]
+
+    monkeypatch.setattr(gui, "mounted_devices_for", mounts_for)
+    win = MainWindow(cache_dir="/nonexistent-cache", local_dirs=(),
+                     device_scanner=lambda: [card], auto_poll=False, devices=[])
+    # Cold cache: the constructor's initial list already probed the mounts
+    # (the first item is auto-selected, so update_device_info ran).
+    assert mount_calls == ["/dev/sdh"]
+    win._request_scan("poll")
+    settle_scans(win)
+    # The scan folded the mount state into its own pass...
+    assert mount_calls == ["/dev/sdh", "/dev/sdh"]
+    # ...and picking a target reads the cache: no query of its own.
+    win.device_combo.setCurrentIndex(-1)
+    win.device_combo.setCurrentIndex(0)
+    assert mount_calls == ["/dev/sdh", "/dev/sdh"]
+    assert win.unmount_button.isEnabled()
+    assert "sdh" in win.device_info.text()
+    win.close()
+
+
+def test_rescan_button_scans_in_background():
+    """The Rescan button goes through the worker too: the click must not
+    freeze the window for the duration of the enumeration."""
+    app = get_app()
+    card1 = {"path": "/dev/sdh", "name": "sdh", "size": 32 * 1024**3, "removable": True}
+    card2 = {"path": "/dev/sdi", "name": "sdi", "size": 64 * 1024**3, "removable": True}
+    state = {"devices": [card1]}
+    win = MainWindow(cache_dir="/nonexistent-cache", local_dirs=(),
+                     device_scanner=lambda: list(state["devices"]),
+                     auto_poll=False, devices=[])
+    assert win.device_combo.count() == 1
+    state["devices"].append(card2)
+    win.refresh_devices_button.click()
+    settle_scans(win)
+    assert win.device_combo.count() == 2
+    win.close()
+
+
+def test_poll_timer_runs_the_scan_in_background():
+    """The 3 s timer is wired to the background path, not to a synchronous
+    scan on the event loop."""
+    import threading
+
+    from PySide6.QtTest import QTest
+
+    app = get_app()
+    scanned_on = []
+
+    def scanner():
+        scanned_on.append(threading.get_ident())
+        return []
+
+    win = MainWindow(cache_dir="/nonexistent-cache", local_dirs=(),
+                     device_scanner=scanner, auto_poll=True, devices=[])
+    try:
+        assert win.poll_timer.interval() == 3000
+        win.poll_timer.setInterval(10)   # fire ticks without waiting 3 s
+        win.poll_timer.start()
+        QTest.qWait(200)
+        settle_scans(win)
+    finally:
+        win.poll_timer.stop()
+        win.close()
+    # the constructor scanned on the GUI thread; the timer ticks did not
+    assert scanned_on and scanned_on[0] == threading.get_ident()
+    assert any(t != threading.get_ident() for t in scanned_on)
+
+
+def test_production_scanner_defers_the_size_filter_to_the_toggle(monkeypatch):
+    """The production scanner must not pre-filter large drives: the 'All
+    drives' checkbox is what applies the 256 GB cap. (list_devices() used to
+    filter internally with show_all=False, which made the toggle a no-op.)"""
+    from burner import gui
+
+    app = get_app()
+    captured = {}
+
+    def fake_list_devices(show_all=False, with_mounts=False):
+        captured["show_all"] = show_all
+        captured["with_mounts"] = with_mounts
+        return []
+
+    monkeypatch.setattr(gui, "list_devices", fake_list_devices)
+    win = gui.MainWindow(cache_dir="/nonexistent-cache", local_dirs=())
+    try:
+        assert captured.get("show_all") is True     # raw enumeration...
+        assert captured.get("with_mounts") is True  # ...mounts folded in
+    finally:
+        win.poll_timer.stop()
+        settle_scans(win)
+        win.close()
+
+
 def test_worker_pipes_password_to_sudo(monkeypatch):
     app = get_app()
     import tempfile
@@ -542,10 +791,13 @@ def test_show_all_toggle_filters_large_drives():
                      device_scanner=lambda: list(fake), auto_poll=False)
     assert [d["path"] for d in win.devices] == ["/dev/disk15"]
     assert win.device_combo.count() == 1
-    win.show_all_check.setChecked(True)
-    win.refresh_devices()
+    win.show_all_check.setChecked(True)   # the toggle triggers a background rescan
+    win.refresh_devices()                 # the synchronous primitive still works too
     assert [d["path"] for d in win.devices] == ["/dev/disk15", "/dev/disk7"]
     assert win.device_combo.count() == 2
+    settle_scans(win)   # the toggle's own scan lands; no thread is left behind
+    assert [d["path"] for d in win.devices] == ["/dev/disk15", "/dev/disk7"]
+    win.close()
 
 
 def test_confirm_dialog_countdown_ticks_one_second_per_tick():

@@ -491,6 +491,48 @@ class FlashWorker(QThread):
                 self.proc.terminate()
 
 
+class DeviceScanWorker(QThread):
+    """Device enumeration + mount lookup off the GUI thread.
+
+    The 3 s target-list poll used to run list_devices() inline in a QTimer
+    slot, i.e. on the event loop: a powershell.exe + WMI round-trip on
+    Windows, or one diskutil call per disk on macOS, froze every click and
+    repaint until the scan returned — the reported "lag since you select
+    controls". The scan now runs here and the result is applied on the GUI
+    thread via a queued signal.
+
+    The mount state of every enumerated device is folded into the same pass
+    (the Windows scanner answers disks and partitions in one query), so
+    selecting a target card never has to spawn a query of its own either.
+    """
+
+    # devices is None when the enumeration crashed: no evidence either way,
+    # so the caller must not read that as "all cards removed".
+    scanned = Signal(object, object)
+
+    def __init__(self, scanner, mounts_for, parent=None):
+        super().__init__(parent)
+        self._scanner = scanner
+        self._mounts_for = mounts_for
+
+    def run(self):
+        try:
+            devices = self._scanner()
+        except Exception:
+            devices = None
+        mounts = {}
+        for d in devices or []:
+            if "mounts" in d:  # already folded into the Windows disk query
+                found = d["mounts"]
+            else:
+                try:
+                    found = self._mounts_for(d["path"])
+                except Exception:
+                    found = []
+            mounts[d["path"]] = found
+        self.scanned.emit(devices, mounts)
+
+
 def _badge_pixmap(logo_pix):
     """Paint the circular badge and the bug mark onto one canvas. Drawing it
     ourselves guarantees the mark is dead-center — a QLabel's stylesheet border
@@ -576,9 +618,16 @@ class MainWindow(QMainWindow):
             saved = []
         self.local_dirs = [d for d in dict.fromkeys([*local_dirs, *saved])
                            if isinstance(d, str)]
-        self._scanner = device_scanner or list_devices
+        # Production enumeration lists every candidate drive and folds the
+        # mount lookup into the same Windows query; the 256 GB size filter is
+        # applied on the GUI thread from the "All drives" checkbox (the
+        # scanner itself stays a plain callable so tests can inject one).
+        self._scanner = device_scanner or (
+            lambda: list_devices(show_all=True, with_mounts=True))
         self.show_all_check = QCheckBox("All drives")
-        self.devices = devices if devices is not None else self._scan_devices()
+        # Filled by refresh_devices() below when not given — scanning here
+        # as well would enumerate twice before the window ever appears.
+        self.devices = devices if devices is not None else []
         self._scan_enabled = device_scanner is not None or devices is None
         self._flashing = False
         self._flash_target = None
@@ -588,6 +637,13 @@ class MainWindow(QMainWindow):
         # Consecutive polls in which a selected device has been missing; a single
         # miss is usually a transient enumeration failure, not a removed card.
         self._miss_counts = {}
+        # Background device scans (DeviceScanWorker): at most one in flight,
+        # results applied on the GUI thread. _device_mounts caches the mount
+        # state of every enumerated device so selecting a target never spawns
+        # a mounted-volume query (a second PowerShell start on Windows).
+        self._scan_worker = None
+        self._scan_pending = None
+        self._device_mounts = {}
 
         pal = self.palette()
         # Every flat style below is derived from the *applied* palette, so the
@@ -784,8 +840,12 @@ class MainWindow(QMainWindow):
         self._apply_minimum_size()
 
         self.refresh_images_button.clicked.connect(lambda: self.refresh_images(force=True))
-        self.refresh_devices_button.clicked.connect(self.refresh_devices)
-        self.show_all_check.stateChanged.connect(self.refresh_devices)
+        # Rescan and the "All drives" toggle go through the background scan:
+        # the click must not freeze the window for the duration of the
+        # enumeration (a PowerShell round-trip on Windows).
+        self.refresh_devices_button.clicked.connect(lambda: self._request_scan("refresh"))
+        self.show_all_check.stateChanged.connect(
+            lambda _state: self._request_scan("refresh"))
         self.handset_combo.currentIndexChanged.connect(self._populate_versions)
         self.version_combo.currentIndexChanged.connect(self._update_summary)
         self.device_combo.currentIndexChanged.connect(self.update_device_info)
@@ -793,11 +853,13 @@ class MainWindow(QMainWindow):
         self.flash_button.clicked.connect(self.on_flash)
         self.cancel_button.clicked.connect(lambda: self.on_cancel())
 
-        # Poll the device list so a card swap/removal is detected live.
+        # Poll the device list so a card swap/removal is detected live. The
+        # scan itself runs off the event loop (DeviceScanWorker): a synchronous
+        # enumeration here would freeze every click for its duration.
         if auto_poll and self._scan_enabled:
             self.poll_timer = QTimer(self)
             self.poll_timer.setInterval(3000)
-            self.poll_timer.timeout.connect(self.poll_devices)
+            self.poll_timer.timeout.connect(self._on_poll_tick)
             self.poll_timer.start()
 
     # ------------------------------------------------------ display helpers
@@ -1052,6 +1114,15 @@ QCheckBox::indicator:checked {{ background: {self._ui['accent']}; border-color: 
         self._hide_hover_tip()
         super().close()
 
+    def closeEvent(self, event):
+        # A scan still in flight must not outlive the window: a running
+        # QThread destroyed at exit aborts the process. Bounded — a wedged
+        # enumeration child must not be able to wedge the exit either.
+        worker = self._scan_worker
+        if worker is not None and worker.isRunning():
+            worker.wait(3000)
+        super().closeEvent(event)
+
     # ---------------------------------------------------------------- data
     @staticmethod
     def _signature(d):
@@ -1249,11 +1320,65 @@ QCheckBox::indicator:checked {{ background: {self._ui['accent']}; border-color: 
         self.devices = self._scan_devices() if self._scan_enabled else self.devices
         self._rebuild_combo()
 
-    def poll_devices(self):
-        """Detect a card being swapped or removed while it is selected."""
+    def _on_poll_tick(self):
+        """The 3 s timer fires here: kick a background scan, never enumerate
+        on the event loop (see DeviceScanWorker)."""
         if not self._scan_enabled:
             return
-        fresh = self._scan_devices()
+        self._request_scan("poll")
+
+    def _request_scan(self, mode):
+        """Start a background device scan — at most one at a time.
+
+        A dropped poll tick costs nothing (the next one comes in 3 s); an
+        explicit refresh request arriving while a scan is in flight is
+        remembered and re-run as soon as the current one lands, so a Rescan
+        click is never silently dropped."""
+        running = self._scan_worker
+        if running is not None and running.isRunning():
+            if mode == "refresh":
+                self._scan_pending = "refresh"
+            return
+        self._scan_pending = None
+        worker = DeviceScanWorker(self._scanner, mounted_devices_for)
+        # Bind the mode at request time: a result delivered after a newer
+        # request must not be applied with the newer request's semantics.
+        worker.scanned.connect(
+            lambda devices, mounts, mode=mode:
+            self._on_devices_scanned(devices, mounts, mode))
+        self._scan_worker = worker
+        worker.start()
+
+    def _on_devices_scanned(self, devices, mounts, mode):
+        """Apply a background scan result. Runs on the GUI thread (queued
+        connection); the size filter follows the checkbox as of now, not as
+        of the scan."""
+        pending, self._scan_pending = self._scan_pending, None
+        if devices is None:
+            return  # the enumeration crashed: not evidence of a removal
+        if not self.show_all_check.isChecked():
+            devices = [d for d in devices if d["size"] <= MAX_DEFAULT_SIZE]
+        self._device_mounts = mounts
+        if mode == "refresh":
+            self.devices = devices
+            self._rebuild_combo()
+        else:
+            self._apply_device_scan(devices)
+        if pending:
+            self._request_scan(pending)
+
+    def poll_devices(self):
+        """One synchronous scan + apply. The production timer goes through
+        _request_scan/_on_devices_scanned so the enumeration (a
+        powershell.exe round-trip on Windows, N diskutil calls on macOS)
+        never runs on the event loop; this entry point remains for tests
+        and explicit callers."""
+        if not self._scan_enabled:
+            return
+        self._apply_device_scan(self._scan_devices())
+
+    def _apply_device_scan(self, fresh):
+        """Detect a card being swapped or removed while it is selected."""
         selected_path = self.device_combo.currentData()
         old = {d["path"]: d for d in self.devices}
         new = {d["path"]: d for d in fresh}
@@ -1316,8 +1441,12 @@ QCheckBox::indicator:checked {{ background: {self._ui['accent']}; border-color: 
         self._apply_minimum_size()
         # Only offer unmounting for the selected device — never others. The
         # label stays short so it fits the fixed grid width; the tooltip carries
-        # the detail.
-        mounts = mounted_devices_for(d["path"])
+        # the detail. Mount state comes from the last background scan; only a
+        # cold cache (the first scan still in flight) pays for a direct query.
+        if d["path"] in self._device_mounts:
+            mounts = self._device_mounts[d["path"]]
+        else:
+            mounts = mounted_devices_for(d["path"])
         self.unmount_button.setEnabled(bool(mounts))
         self.unmount_button.setToolTip(
             "Unmount the mounted partitions of this card only" if mounts

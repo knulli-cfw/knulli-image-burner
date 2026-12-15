@@ -466,6 +466,28 @@ GET_DISK_SCRIPT = (
     "MediaType = $media[[int]$_.Number] } } | ConvertTo-Json"
 )
 
+# The GUI poll folds the mount lookup into the disk query: one powershell.exe
+# start per scan instead of 1 + N (every start costs a few hundred ms and the
+# repeated spawns are what made the UI feel laggy on Windows). The partition
+# rows are read-only and joined by DiskNumber in Python — no disk
+# configuration is touched, and disks that are not candidates are simply
+# ignored. -Depth 4: PowerShell 5.1's ConvertTo-Json defaults to depth 2,
+# which would truncate the nested disk/partition objects.
+GET_DISK_MOUNTS_SCRIPT = (
+    "$media = @{}; "
+    "Get-CimInstance Win32_DiskDrive | ForEach-Object { "
+    "$media[[int]($_.DeviceID -replace '.*PHYSICALDRIVE', '')] = $_.MediaType }; "
+    "$disks = @(Get-Disk | Where-Object { -not $_.IsSystem -and -not $_.IsBoot -and "
+    "-not $_.IsOffline -and -not $_.IsReadOnly -and $_.Size -gt 0 } | "
+    "ForEach-Object { [PSCustomObject]@{ Number = $_.Number; Size = $_.Size; "
+    "FriendlyName = $_.FriendlyName; BusType = $_.BusType; "
+    "MediaType = $media[[int]$_.Number] } }); "
+    "$parts = @(Get-Partition | Where-Object { $_.DriveLetter } | "
+    "Select-Object DiskNumber, DriveLetter); "
+    "[PSCustomObject]@{ Disks = $disks; Partitions = $parts } | "
+    "ConvertTo-Json -Depth 4"
+)
+
 
 # Windows names a cheap card reader after its chipset, which is useless in a
 # target list: "Generic MassStorageClass" is the SD card, "USB" is anything
@@ -524,7 +546,7 @@ def is_internal_device(device):
     return info.get("BusType") not in ("SD", "MMC", "USB")
 
 
-def list_windows_devices():
+def list_windows_devices(with_mounts=False):
     r"""Candidate physical disks via PowerShell `Get-Disk`.
 
     Three things the first version got wrong:
@@ -542,10 +564,35 @@ def list_windows_devices():
 
     System/boot/offline/read-only disks are dropped in PowerShell *and* again in
     Python: an accidental flash of the machine's own drive is unrecoverable.
+
+    `with_mounts=True` folds the mount lookup into the same single PowerShell
+    pass (used by the GUI's background scan): every device dict then carries a
+    "mounts" list of (device, drive-letter) pairs — exactly what
+    `windows_mounts` would return for that disk, but without its own query.
     """
-    candidates = powershell_json(GET_DISK_SCRIPT)
+    if with_mounts:
+        combined = powershell_json(GET_DISK_MOUNTS_SCRIPT)
+        combined = combined[0] if combined else {}
+        disks = combined.get("Disks") or []
+        partitions = combined.get("Partitions") or []
+        # PowerShell serialises single-element arrays as bare objects
+        if isinstance(disks, dict):
+            disks = [disks]
+        if isinstance(partitions, dict):
+            partitions = [partitions]
+        letters = {}
+        for row in partitions:
+            if not isinstance(row, dict):
+                continue
+            letter = str(row.get("DriveLetter") or "").strip()
+            number = row.get("DiskNumber")
+            if letter and number is not None:
+                letters.setdefault(int(number), []).append(letter)
+    else:
+        disks = powershell_json(GET_DISK_SCRIPT)
+        letters = {}
     devices = []
-    for d in candidates:
+    for d in disks:
         number = d.get("Number")
         if number is None:
             continue
@@ -563,7 +610,7 @@ def list_windows_devices():
             continue
         removable = bus in ("SD", "MMC") or "removable" in media
         friendly = d.get("FriendlyName") or f"Disk {number}"
-        devices.append({
+        device = {
             "path": f"\\\\.\\PhysicalDrive{number}",
             "name": friendly,
             "label": device_label({"raw_name": friendly}),
@@ -573,20 +620,28 @@ def list_windows_devices():
             # "USB drive" (an external SSD/HDD in an enclosure) versus "USB card"
             # (a real SD card in a reader): only the latter is a knulli target.
             "kind": f"{bus} card" if removable else f"{bus} drive",
-        })
+        }
+        if with_mounts:
+            device["mounts"] = [(device["path"], f"{letter}:")
+                                for letter in letters.get(number, [])]
+        devices.append(device)
     return devices
 
 
-def list_devices(show_all=False):
+def list_devices(show_all=False, with_mounts=False):
     """Candidate target devices.
 
     By default, external drives larger than MAX_DEFAULT_SIZE (256 GB) are
     excluded even if macOS reports them as "removable" — external NVMe/SSD
     enclosures do that. Pass show_all=True (GUI toggle / CLI --all) to list
     them as well.
+
+    with_mounts is a Windows-only fold-in used by the GUI's background scan:
+    each device dict then carries its mounted partitions ("mounts") from the
+    same query, so the GUI never has to spawn a second lookup per disk.
     """
     if is_windows():
-        devices = list_windows_devices()
+        devices = list_windows_devices(with_mounts=with_mounts)
     elif is_macos():
         devices = list_macos_devices()
     elif is_linux():

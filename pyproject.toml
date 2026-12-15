@@ -1,6 +1,6 @@
 [project]
 name = "knulli-image-burner"
-version = "0.1.0"
+version = "0.1.2"
 description = "KNULLI SD card burner: flash the universal H700 image and pin the board model"
 requires-python = ">=3.10"
 # certifi: the CA bundle for HTTPS in frozen builds, where the platform's
